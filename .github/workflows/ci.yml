@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64-gcc
+            os: ubuntu-24.04
+            cxx: g++
+          - name: linux-x86_64-clang
+            os: ubuntu-24.04
+            cxx: clang++
+          - name: macos-arm64-clang
+            os: macos-14
+            cxx: clang++
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+
+      - name: Build
+        run: cmake --build build -j4
+
+      # Smoke tests only: CI runners are shared VMs, so their timings mean
+      # nothing. These just prove every code path runs to completion.
+      - name: Smoke - pipeline demo
+        run: ./build/simd_nanoring 2 200000
+
+      - name: Smoke - experiment suite
+        run: ./build/run_experiments --runs 2 --messages 200000 --out "$RUNNER_TEMP/bench.md"
+
+      # Single source of truth: README numbers must be exactly the committed
+      # benchmarks.md, and every README block must still be produced.
+      - name: README in sync with benchmarks.md
+        run: python3 tools/update_readme.py --check
+
+      - name: Every README block is still generated
+        run: |
+          cp README.md "$RUNNER_TEMP/README.md"
+          python3 tools/update_readme.py --bench "$RUNNER_TEMP/bench.md" --readme "$RUNNER_TEMP/README.md"

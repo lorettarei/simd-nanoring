@@ -20,6 +20,7 @@ public:
     struct Config {
         size_t num_book_threads = 4;
         bool measure_latency = true;
+        const std::vector<uint64_t>* symbols = nullptr;  // see Pipeline::Config
     };
 
     struct Results {
@@ -61,6 +62,9 @@ public:
             h ^= (h >> 33);
             return h % config_.num_book_threads;
         };
+
+        if (config_.symbols)
+            for (uint64_t k : *config_.symbols) shard_managers[get_shard(k)].register_symbol(k);
 
         auto start_time = std::chrono::high_resolution_clock::now();
 

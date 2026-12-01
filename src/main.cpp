@@ -110,6 +110,8 @@ int main(int argc, char* argv[]) {
     Pipeline::Config cfg;
     cfg.num_book_threads = num_threads;
     cfg.measure_latency = true;
+    auto symbols = unique_tickers(decoded.data(), num_decoded);
+    cfg.symbols = &symbols;
 
     Pipeline pipeline(cfg);
     auto results = pipeline.run(decoded.data(), num_decoded);

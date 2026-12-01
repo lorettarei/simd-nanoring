@@ -8,6 +8,10 @@
 #include <numeric>
 #include <random>
 #include <thread>
+#include <memory>
+#include <sstream>
+#include <cstdlib>
+#include <atomic>
 
 #include "itch_messages.h"
 #include "simd_decoder.h"
@@ -15,6 +19,7 @@
 #include "order_book.h"
 #include "pipeline.h"
 #include "routed_pipeline.h"
+#include "bench_harness.h"
 
 // ============================================================
 // DATA GENERATION
@@ -36,7 +41,7 @@ static const char* TICKERS[] = {
     "V       ", "MA      ", "AXP     ", "GS      ",
     "MS      ", "C       ", "WFC     ", "USB     ",
     "T       ", "VZ      ", "TMUS    ", "CMCSA   ",
-    "NFLX    ", "ROKU    ", "SPOT    ", "ZM      "
+    "ROKU    ", "SPOT    ", "ZM      ", "DOCU    "
 };
 static constexpr size_t NUM_TICKERS = sizeof(TICKERS) / sizeof(TICKERS[0]);
 
@@ -98,51 +103,99 @@ TestData generate_test_data(size_t num_messages, unsigned seed = 42) {
 }
 
 // ============================================================
-// BENCHMARK UTILITIES
+// RESULT COLLECTION
 // ============================================================
+//
+// benchmarks.md is the single source of truth for every number in the
+// README. Each section below is emitted between
+//   <!-- BENCH:<key>:BEGIN --> ... <!-- BENCH:<key>:END -->
+// markers; tools/update_readme.py copies those blocks into README.md.
 
-struct BenchmarkResult {
-    std::string name;
+struct Options {
+    int runs = 10;
+    size_t messages = 20000000;
+    std::string out =
+#ifdef NANORING_SOURCE_DIR
+        std::string(NANORING_SOURCE_DIR) + "/benchmarks.md";
+#else
+        "benchmarks.md";
+#endif
+};
+static Options g_opt;
+
+struct Row {
     std::string config;
     size_t messages;
-    double time_ms;
-    double throughput_mpps;
+    RunStats st;
+    double ref_median_ms;   // 0 = no baseline for this row
     std::string extra;
 };
 
-std::vector<BenchmarkResult> all_results;
+struct Section {
+    std::string key;
+    std::string title;
+    std::string baseline_desc;   // what the "vs baseline" column means
+    std::vector<Row> rows;
+};
 
-void record_result(const std::string& name, const std::string& config,
-                   size_t messages, double time_ms, const std::string& extra = "") {
-    double mpps = (messages / 1e6) / (time_ms / 1000.0);
-    all_results.push_back({name, config, messages, time_ms, mpps, extra});
-    std::cout << "  " << std::left << std::setw(40) << config
-              << " | " << std::fixed << std::setprecision(2)
-              << std::setw(8) << time_ms << " ms | "
-              << std::setw(8) << mpps << " Mpps";
+static std::vector<Section> g_sections;
+
+static Section& section(const std::string& key, const std::string& title,
+                        const std::string& baseline_desc) {
+    for (auto& s : g_sections)
+        if (s.key == key) return s;
+    g_sections.push_back({key, title, baseline_desc, {}});
+    return g_sections.back();
+}
+
+static double median_of(const std::string& key, const std::string& config) {
+    for (auto& s : g_sections)
+        if (s.key == key)
+            for (auto& r : s.rows)
+                if (r.config == config) return r.st.median;
+    return 0;
+}
+
+static void record(Section& sec, const std::string& config, size_t n,
+                   const RunStats& st, double ref_median_ms = 0,
+                   const std::string& extra = "") {
+    sec.rows.push_back({config, n, st, ref_median_ms, extra});
+    double mpps = (n / 1e6) / (st.median / 1000.0);
+    std::cout << "  " << std::left << std::setw(36) << config << std::right
+              << " | med " << std::fixed << std::setprecision(2) << std::setw(8) << st.median
+              << " ms | min " << std::setw(8) << st.min
+              << " ms | cv " << std::setw(5) << std::setprecision(1) << st.cv_pct() << "%"
+              << " | " << std::setprecision(2) << std::setw(8) << mpps << " Mpps";
+    if (ref_median_ms > 0)
+        std::cout << " | " << std::setprecision(2) << ref_median_ms / st.median << "x";
     if (!extra.empty()) std::cout << " | " << extra;
     std::cout << "\n";
 }
 
+static void banner(const char* title) {
+    std::cout << "\n" << std::string(70, '=') << "\n" << title << "\n"
+              << std::string(70, '=') << "\n";
+}
+
+static std::vector<uint64_t> g_symbols;  // symbol universe, filled in main()
+
+// Keeps the optimizer from deleting benchmark loops whose result is unused.
+static volatile size_t g_sink;
+
 // ============================================================
-// EXPERIMENT 1: SIMD DECODE THROUGHPUT
-// Measures raw decoding speed: scalar vs. SIMD vectorized
+// EXPERIMENT 1: DECODE THROUGHPUT + DATA LAYOUT
 // ============================================================
 
 void experiment_simd_decode(const TestData& data) {
-    std::cout << "\n" << std::string(70, '=') << "\n";
-    std::cout << "EXPERIMENT 1: Decode + Data Layout (AoS vs SoA)\n";
-    std::cout << std::string(70, '=') << "\n";
+    banner("EXPERIMENT 1: Decode + Data Layout (AoS vs SoA)");
 
     size_t n = data.raw_add_orders.size();
     std::vector<DecodedOrder> output(n);
+    auto& dec = section("decode", "Decode Throughput (Add Order, AoS → AoS)",
+                        "time ratio vs. scalar decode");
 
-    // Warmup
-    SimdDecoder::decode_add_orders_simd(data.raw_add_orders.data(), n, output.data());
-
-    // Scalar decode (force scalar by processing one at a time)
-    {
-        auto start = std::chrono::high_resolution_clock::now();
+    auto scalar = measure(g_opt.runs, [&] {
+        auto start = BenchClock::now();
         for (size_t i = 0; i < n; i++) {
             output[i].type = DecodedOrder::Type::Add;
             output[i].side = data.raw_add_orders[i].buy_sell_indicator;
@@ -157,571 +210,388 @@ void experiment_simd_decode(const TestData& data) {
             output[i].shares = __builtin_bswap32(s);
             std::memcpy(&output[i].order_ref, &data.raw_add_orders[i].order_ref_num, 8);
         }
-        auto end = std::chrono::high_resolution_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(end - start).count();
-        record_result("SIMD Decode", "Scalar (sequential field extraction)", n, ms);
-    }
+        auto end = BenchClock::now();
+        g_sink = output[n - 1].price;
+        return elapsed_ms(start, end);
+    });
+    record(dec, "Scalar (sequential field extraction)", n, scalar, scalar.median);
 
-    // SIMD decode
-    {
-        auto start = std::chrono::high_resolution_clock::now();
-        size_t decoded = SimdDecoder::decode_add_orders_simd(
-            data.raw_add_orders.data(), n, output.data());
-        auto end = std::chrono::high_resolution_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(end - start).count();
-        record_result("SIMD Decode", "SIMD Vectorized (4-wide batch)", n, ms,
-                     "decoded=" + std::to_string(decoded));
-    }
+    size_t decoded = 0;
+    auto simd = measure(g_opt.runs, [&] {
+        auto start = BenchClock::now();
+        decoded = SimdDecoder::decode_add_orders_simd(data.raw_add_orders.data(), n, output.data());
+        auto end = BenchClock::now();
+        return elapsed_ms(start, end);
+    });
+    record(dec, "SIMD vectorized (4-wide batch)", n, simd, scalar.median,
+           "decoded=" + std::to_string(decoded));
 
-    // SoA vs AoS downstream comparison:
-    // Task: "find all AAPL orders with price > 300000" — a realistic filter
-    // that mimics what a strategy or risk check would do post-decode.
-
+    // Downstream filter: "find all AAPL orders with price > $30.00".
     uint64_t target_ticker = 0;
     std::memcpy(&target_ticker, "AAPL    ", 8);
-    uint32_t price_threshold = 300000;
+    const uint32_t price_threshold = 300000;
+    auto& lay = section("layout", "Data Layout: AoS vs SoA (downstream filter)",
+                        "time ratio vs. AoS scan");
 
-    // AoS scan: iterate DecodedOrder[], check ticker + price per struct
-    {
-        auto start = std::chrono::high_resolution_clock::now();
-        size_t matches = 0;
-        for (size_t i = 0; i < n; i++) {
-            if (output[i].ticker_key == target_ticker && output[i].price > price_threshold) {
-                matches++;
-            }
-        }
-        auto end = std::chrono::high_resolution_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(end - start).count();
-        record_result("AoS vs SoA", "AoS scan (stride-48 per field)", n, ms,
-                     "matches=" + std::to_string(matches));
-    }
+    size_t matches = 0;
+    auto aos = measure(g_opt.runs, [&] {
+        auto start = BenchClock::now();
+        size_t m = 0;
+        for (size_t i = 0; i < n; i++)
+            if (output[i].ticker_key == target_ticker && output[i].price > price_threshold) m++;
+        auto end = BenchClock::now();
+        matches = m;
+        return elapsed_ms(start, end);
+    });
+    record(lay, "AoS scan (stride-48 per field)", n, aos, aos.median,
+           "matches=" + std::to_string(matches));
 
-    // Decode into SoA layout
     std::vector<uint64_t> soa_tickers(n);
     std::vector<uint32_t> soa_prices(n);
-    std::vector<uint32_t> soa_shares(n);
     for (size_t i = 0; i < n; i++) {
         soa_tickers[i] = output[i].ticker_key;
         soa_prices[i] = output[i].price;
-        soa_shares[i] = output[i].shares;
     }
 
-    // SoA scalar scan: separate arrays, but still scalar comparison
-    {
-        auto start = std::chrono::high_resolution_clock::now();
-        size_t matches = 0;
-        for (size_t i = 0; i < n; i++) {
-            if (soa_tickers[i] == target_ticker && soa_prices[i] > price_threshold) {
-                matches++;
-            }
-        }
-        auto end = std::chrono::high_resolution_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(end - start).count();
-        record_result("AoS vs SoA", "SoA scalar scan (contiguous fields)", n, ms,
-                     "matches=" + std::to_string(matches));
-    }
+    auto soa_scalar = measure(g_opt.runs, [&] {
+        auto start = BenchClock::now();
+        size_t m = 0;
+        for (size_t i = 0; i < n; i++)
+            if (soa_tickers[i] == target_ticker && soa_prices[i] > price_threshold) m++;
+        auto end = BenchClock::now();
+        matches = m;
+        return elapsed_ms(start, end);
+    });
+    record(lay, "SoA scalar scan (contiguous fields)", n, soa_scalar, aos.median,
+           "matches=" + std::to_string(matches));
 
-    // SoA SIMD scan: vectorized ticker compare + price threshold
-    {
-        auto start = std::chrono::high_resolution_clock::now();
-        size_t matches = 0;
-
+    auto soa_simd = measure(g_opt.runs, [&] {
+        auto start = BenchClock::now();
+        size_t m = 0;
+        size_t i = 0;
 #if defined(__aarch64__) || defined(_M_ARM64)
         uint64x2_t target_vec = vdupq_n_u64(target_ticker);
         uint32x4_t thresh_vec = vdupq_n_u32(price_threshold);
-
-        size_t i = 0;
         for (; i + 4 <= n; i += 4) {
-            // Check 4 tickers (2 per NEON register)
-            uint64x2_t t01 = vld1q_u64(&soa_tickers[i]);
-            uint64x2_t t23 = vld1q_u64(&soa_tickers[i + 2]);
-            uint64x2_t cmp01 = vceqq_u64(t01, target_vec);
-            uint64x2_t cmp23 = vceqq_u64(t23, target_vec);
-
-            // Check 4 prices (one NEON register)
-            uint32x4_t prices = vld1q_u32(&soa_prices[i]);
-            uint32x4_t price_cmp = vcgtq_u32(prices, thresh_vec);
-
-            // Combine: ticker match AND price > threshold
-            uint32x4_t ticker_mask = vcombine_u32(
-                vmovn_u64(cmp01), vmovn_u64(cmp23)
-            );
+            uint64x2_t cmp01 = vceqq_u64(vld1q_u64(&soa_tickers[i]), target_vec);
+            uint64x2_t cmp23 = vceqq_u64(vld1q_u64(&soa_tickers[i + 2]), target_vec);
+            uint32x4_t price_cmp = vcgtq_u32(vld1q_u32(&soa_prices[i]), thresh_vec);
+            uint32x4_t ticker_mask = vcombine_u32(vmovn_u64(cmp01), vmovn_u64(cmp23));
             uint32x4_t combined = vandq_u32(ticker_mask, price_cmp);
-
-            // Count matches
-            matches += (vgetq_lane_u32(combined, 0) ? 1 : 0);
-            matches += (vgetq_lane_u32(combined, 1) ? 1 : 0);
-            matches += (vgetq_lane_u32(combined, 2) ? 1 : 0);
-            matches += (vgetq_lane_u32(combined, 3) ? 1 : 0);
-        }
-        // Scalar tail
-        for (; i < n; i++) {
-            if (soa_tickers[i] == target_ticker && soa_prices[i] > price_threshold)
-                matches++;
+            m += (vgetq_lane_u32(combined, 0) ? 1 : 0);
+            m += (vgetq_lane_u32(combined, 1) ? 1 : 0);
+            m += (vgetq_lane_u32(combined, 2) ? 1 : 0);
+            m += (vgetq_lane_u32(combined, 3) ? 1 : 0);
         }
 #elif defined(__x86_64__) || defined(_M_X64)
-        __m256i target_vec = _mm256_set1_epi64x(target_ticker);
-        __m128i thresh_vec = _mm_set1_epi32(price_threshold);
-
-        size_t i = 0;
+        __m256i target_vec = _mm256_set1_epi64x(static_cast<long long>(target_ticker));
+        __m128i thresh_vec = _mm_set1_epi32(static_cast<int>(price_threshold));
         for (; i + 4 <= n; i += 4) {
-            __m256i tickers = _mm256_loadu_si256((__m256i*)&soa_tickers[i]);
-            __m256i tcmp = _mm256_cmpeq_epi64(tickers, target_vec);
-            int tmask = _mm256_movemask_pd(_mm256_castsi256_pd(tcmp));
-
-            __m128i prices = _mm_loadu_si128((__m128i*)&soa_prices[i]);
-            __m128i pcmp = _mm_cmpgt_epi32(prices, thresh_vec);
-            int pmask = _mm_movemask_ps(_mm_castsi128_ps(pcmp));
-
-            matches += __builtin_popcount(tmask & pmask);
-        }
-        for (; i < n; i++) {
-            if (soa_tickers[i] == target_ticker && soa_prices[i] > price_threshold)
-                matches++;
-        }
-#else
-        for (size_t i = 0; i < n; i++) {
-            if (soa_tickers[i] == target_ticker && soa_prices[i] > price_threshold)
-                matches++;
+            __m256i tickers = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&soa_tickers[i]));
+            int tmask = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(tickers, target_vec)));
+            __m128i prices = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&soa_prices[i]));
+            int pmask = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(prices, thresh_vec)));
+            m += static_cast<size_t>(__builtin_popcount(tmask & pmask));
         }
 #endif
-
-        auto end = std::chrono::high_resolution_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(end - start).count();
-        record_result("AoS vs SoA", "SoA SIMD scan (vectorized compare)", n, ms,
-                     "matches=" + std::to_string(matches));
-    }
+        for (; i < n; i++)
+            if (soa_tickers[i] == target_ticker && soa_prices[i] > price_threshold) m++;
+        auto end = BenchClock::now();
+        matches = m;
+        return elapsed_ms(start, end);
+    });
+    record(lay, "SoA SIMD scan (vectorized compare)", n, soa_simd, aos.median,
+           "matches=" + std::to_string(matches));
 }
 
 // ============================================================
-// EXPERIMENT 2: BROADCAST JOURNAL SCALING
-// Tests read throughput with increasing consumer threads
+// EXPERIMENT 2: BROADCAST JOURNAL — NAIVE vs BATCHED PUBLISH
+// Naive: one atomic store per message, consumer reloads the index each spin.
+// Batched: write 64 payloads then one release store; consumer drains a
+// locally cached published index before touching the atomic again.
+// (Both use unconditional publish: this measures the ring, not backpressure.)
 // ============================================================
 
-void experiment_broadcast_scaling(const TestData& data) {
-    std::cout << "\n" << std::string(70, '=') << "\n";
-    std::cout << "EXPERIMENT 2: Broadcast Journal Consumer Scaling\n";
-    std::cout << std::string(70, '=') << "\n";
-
+template <bool Batched>
+static double run_journal_once(const TestData& data, int num_consumers) {
     size_t n = data.orders.size();
-    std::vector<int> thread_counts = {1, 2, 4, 8};
-
-    for (int num_consumers : thread_counts) {
-        BroadcastJournal<131072> journal;
-        std::atomic<bool> done{false};
-        std::vector<size_t> consumer_reads(num_consumers, 0);
-
-        auto start = std::chrono::high_resolution_clock::now();
-
-        // Spawn consumers
-        std::vector<std::thread> consumers;
-        for (int c = 0; c < num_consumers; c++) {
-            consumers.emplace_back([&, c]() {
-                pin_to_core(c + 1);
-                size_t local_seq = 0;
-                while (true) {
-                    size_t pub = journal.get_published_index();
-                    if (local_seq >= pub) {
-                        if (done.load(std::memory_order_acquire)) break;
-                        cpu_pause();
-                        continue;
-                    }
-                    while (local_seq < pub) {
-                        volatile auto& payload = journal.get_payload<DecodedOrder>(local_seq);
-                        (void)payload;
-                        local_seq++;
-                    }
-                }
-                consumer_reads[c] = local_seq;
-            });
-        }
-
-        // Producer
-        for (size_t i = 0; i < n; i++) {
-            journal.publish(i, data.orders[i]);
-        }
-        done.store(true, std::memory_order_release);
-
-        for (auto& t : consumers) t.join();
-
-        auto end = std::chrono::high_resolution_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(end - start).count();
-
-        size_t total_read = 0;
-        for (auto r : consumer_reads) total_read += r;
-
-        std::string cfg = std::to_string(num_consumers) + " consumer thread(s)";
-        record_result("Broadcast Scale", cfg, n, ms,
-                     "total_reads=" + std::to_string(total_read));
-    }
-}
-
-// ============================================================
-// EXPERIMENT 3: PIPELINE THROUGHPUT + SCALING
-// Full pipeline: decode → journal → sharded book threads
-// ============================================================
-
-void experiment_pipeline_scaling(const TestData& data) {
-    std::cout << "\n" << std::string(70, '=') << "\n";
-    std::cout << "EXPERIMENT 3: Pipeline Throughput (Sharded Book Threads)\n";
-    std::cout << std::string(70, '=') << "\n";
-
-    size_t n = data.orders.size();
-    std::vector<int> thread_counts = {1, 2, 4, 8};
-
-    for (int num_threads : thread_counts) {
-        Pipeline::Config cfg;
-        cfg.num_book_threads = num_threads;
-        cfg.measure_latency = false;
-
-        Pipeline pipeline(cfg);
-        auto results = pipeline.run(data.orders.data(), n);
-
-        std::string config_str = std::to_string(num_threads) + " book thread(s)";
-        std::string extra = "per_thread=[";
-        for (size_t t = 0; t < results.thread_message_counts.size(); t++) {
-            if (t > 0) extra += ",";
-            extra += std::to_string(results.thread_message_counts[t]);
-        }
-        extra += "]";
-
-        record_result("Pipeline", config_str, n, results.total_time_ms, extra);
-    }
-}
-
-// ============================================================
-// EXPERIMENT 4: END-TO-END LATENCY DISTRIBUTION
-// Measures tick-to-book-update latency at various percentiles
-// ============================================================
-
-void experiment_latency(const TestData& data) {
-    std::cout << "\n" << std::string(70, '=') << "\n";
-    std::cout << "EXPERIMENT 4: End-to-End Latency Distribution\n";
-    std::cout << std::string(70, '=') << "\n";
-
-    size_t n = std::min(data.orders.size(), size_t(2000000));  // 2M for latency test
-
-    BroadcastJournal<131072> journal;
+    auto journal = std::make_unique<BroadcastJournal<131072>>();
     std::atomic<bool> done{false};
-    std::vector<uint64_t> publish_times(n);
-    std::vector<uint64_t> consume_times(n);
+    std::vector<size_t> reads(num_consumers, 0);
 
-    // Single consumer measuring per-message latency
+    auto start = BenchClock::now();
+    std::vector<std::thread> consumers;
+    for (int c = 0; c < num_consumers; c++) {
+        consumers.emplace_back([&, c]() {
+            pin_to_core(c + 1);
+            size_t local_seq = 0;
+            size_t cached = 0;
+            while (true) {
+                size_t pub;
+                if (Batched) {
+                    if (local_seq >= cached) cached = journal->get_published_index();
+                    pub = cached;
+                } else {
+                    pub = journal->get_published_index();
+                }
+                if (local_seq >= pub) {
+                    // Re-check after seeing `done` so we never exit with
+                    // messages that were published just before the flag.
+                    if (done.load(std::memory_order_acquire) &&
+                        local_seq >= journal->get_published_index()) break;
+                    cpu_pause();
+                    continue;
+                }
+                while (local_seq < pub) {
+                    volatile auto& payload = journal->template get_payload<DecodedOrder>(local_seq);
+                    (void)payload;
+                    local_seq++;
+                }
+            }
+            reads[c] = local_seq;
+        });
+    }
+
+    if (Batched) {
+        static constexpr size_t BATCH = 64;
+        for (size_t i = 0; i < n; i++) {
+            journal->publish_payload(i, data.orders[i]);
+            if ((i + 1) % BATCH == 0 || i == n - 1) journal->publish_fence(i + 1);
+        }
+    } else {
+        for (size_t i = 0; i < n; i++) journal->publish(i, data.orders[i]);
+    }
+    done.store(true, std::memory_order_release);
+    for (auto& t : consumers) t.join();
+    auto end = BenchClock::now();
+
+    for (size_t r : reads) g_sink = r;
+    return elapsed_ms(start, end);
+}
+
+void experiment_journal(const TestData& data) {
+    banner("EXPERIMENT 2: Broadcast Journal (Naive vs Batched Publish)");
+    size_t n = data.orders.size();
+    auto& sec = section("journal", "Broadcast Journal Scaling",
+                        "time ratio vs. naive publish with the same consumer count");
+
+    for (int c : {1, 2, 4, 8}) {
+        auto st = measure(g_opt.runs, [&] { return run_journal_once<false>(data, c); });
+        record(sec, "Naive (" + std::to_string(c) + " consumers)", n, st);
+    }
+    for (int c : {1, 2, 4, 8}) {
+        auto st = measure(g_opt.runs, [&] { return run_journal_once<true>(data, c); });
+        record(sec, "Batched-64 + cached (" + std::to_string(c) + " consumers)", n, st,
+               median_of("journal", "Naive (" + std::to_string(c) + " consumers)"));
+    }
+}
+
+// ============================================================
+// EXPERIMENT 3: END-TO-END PIPELINE — BROADCAST vs ROUTED
+// ============================================================
+
+static std::string per_thread_str(const std::vector<size_t>& counts) {
+    std::string s = "per_thread=[";
+    for (size_t t = 0; t < counts.size(); t++) {
+        if (t) s += ",";
+        s += std::to_string(counts[t]);
+    }
+    return s + "]";
+}
+
+void experiment_pipeline(const TestData& data) {
+    banner("EXPERIMENT 3: End-to-End Pipeline (Broadcast vs Routed)");
+    size_t n = data.orders.size();
+
+    auto& bc = section("pipeline", "End-to-End Pipeline (broadcast journal → sharded books)",
+                       "speedup vs. 1 book thread; efficiency = speedup / threads");
+    double base = 0;
+    for (int t : {1, 2, 4, 8}) {
+        std::vector<size_t> counts;
+        auto st = measure(g_opt.runs, [&] {
+            Pipeline::Config cfg;
+            cfg.num_book_threads = t;
+            cfg.measure_latency = false;
+            cfg.symbols = &g_symbols;
+            Pipeline p(cfg);
+            auto r = p.run(data.orders.data(), n);
+            counts = r.thread_message_counts;
+            return r.total_time_ms;
+        });
+        if (t == 1) base = st.median;
+        int eff = static_cast<int>(std::lround(100.0 * base / st.median / t));
+        record(bc, std::to_string(t) + " book thread(s)", n, st, base,
+               "efficiency=" + std::to_string(eff) + "% " + per_thread_str(counts));
+    }
+
+    auto& rt = section("routed", "Broadcast vs Routed Pipeline",
+                       "time ratio vs. broadcast pipeline with the same thread count (<1 = routed is slower)");
+    for (int t : {1, 2, 4, 8}) {
+        std::vector<size_t> counts;
+        auto st = measure(g_opt.runs, [&] {
+            RoutedPipeline::Config cfg;
+            cfg.num_book_threads = t;
+            cfg.measure_latency = false;
+            cfg.symbols = &g_symbols;
+            RoutedPipeline p(cfg);
+            auto r = p.run(data.orders.data(), n);
+            counts = r.thread_message_counts;
+            return r.total_time_ms;
+        });
+        record(rt, "Routed (" + std::to_string(t) + " threads)", n, st,
+               median_of("pipeline", std::to_string(t) + " book thread(s)"),
+               per_thread_str(counts));
+    }
+}
+
+// ============================================================
+// EXPERIMENT 4: ORDER BOOK COMPUTATION THROUGHPUT
+// ============================================================
+
+void experiment_book_throughput(const TestData& data) {
+    banner("EXPERIMENT 4: Order Book Computation Throughput");
+    size_t n = data.orders.size();
+    auto& sec = section("book", "Order Book Computation (no journal, pre-partitioned input)",
+                        "time ratio vs. single book");
+
+    std::string extra;
+    auto single = measure(g_opt.runs, [&] {
+        auto book = std::make_unique<OrderBook>();
+        book->reserve_orders();
+        auto start = BenchClock::now();
+        for (size_t i = 0; i < n; i++) book->apply(data.orders[i]);
+        auto end = BenchClock::now();
+        extra = "adds=" + std::to_string(book->stats().adds) +
+                " execs=" + std::to_string(book->stats().executes);
+        return elapsed_ms(start, end);
+    });
+    record(sec, "Single book (all symbols, sequential)", n, single, single.median, extra);
+
+    auto sharded = measure(g_opt.runs, [&] {
+        auto mgr = std::make_unique<ShardedBookManager>();
+        for (uint64_t k : g_symbols) mgr->register_symbol(k);
+        auto start = BenchClock::now();
+        for (size_t i = 0; i < n; i++) mgr->apply(data.orders[i]);
+        auto end = BenchClock::now();
+        extra = "symbols=" + std::to_string(mgr->symbol_count());
+        return elapsed_ms(start, end);
+    });
+    record(sec, "Sharded manager (sequential)", n, sharded, single.median, extra);
+
+    for (int num_shards : {2, 4, 8}) {
+        std::vector<std::vector<DecodedOrder>> partitions(num_shards);
+        for (size_t i = 0; i < n; i++) {
+            uint64_t h = data.orders[i].ticker_key * 0x9E3779B97F4A7C15ULL;
+            h ^= (h >> 33);
+            partitions[h % num_shards].push_back(data.orders[i]);
+        }
+        std::vector<std::vector<uint64_t>> part_symbols(num_shards);
+        for (int sh = 0; sh < num_shards; sh++)
+            part_symbols[sh] = unique_tickers(partitions[sh].data(), partitions[sh].size());
+        auto st = measure(g_opt.runs, [&] {
+            std::vector<ShardedBookManager> managers(num_shards);
+            for (int sh = 0; sh < num_shards; sh++)
+                for (uint64_t k : part_symbols[sh]) managers[sh].register_symbol(k);
+            auto start = BenchClock::now();
+            std::vector<std::thread> threads;
+            for (int s = 0; s < num_shards; s++) {
+                threads.emplace_back([&, s]() {
+                    pin_to_core(s);
+                    for (auto& order : partitions[s]) managers[s].apply(order);
+                });
+            }
+            for (auto& t : threads) t.join();
+            auto end = BenchClock::now();
+            size_t total = 0;
+            for (auto& m : managers) total += m.total_messages();
+            extra = "total_processed=" + std::to_string(total);
+            return elapsed_ms(start, end);
+        });
+        record(sec, "Parallel sharded (" + std::to_string(num_shards) + " threads)", n, st,
+               single.median, extra);
+    }
+}
+
+// ============================================================
+// EXPERIMENT 5: JOURNAL TRANSIT LATENCY
+// Timestamp at publish, timestamp at consume, per message.
+// ============================================================
+
+struct LatencyRun { double p50, p90, p99, p999, max; };
+static std::vector<LatencyRun> g_latency_runs;
+static double g_clock_res_ns = 0;
+static size_t g_latency_samples = 0;
+
+static LatencyRun run_latency_once(const TestData& data, size_t n) {
+    auto journal = std::make_unique<BroadcastJournal<131072>>();
+    std::atomic<bool> done{false};
+    std::vector<int64_t> publish_times(n), consume_times(n);
+
     std::thread consumer([&]() {
         pin_to_core(1);
         size_t local_seq = 0;
         while (true) {
-            size_t pub = journal.get_published_index();
+            size_t pub = journal->get_published_index();
             if (local_seq >= pub) {
                 if (done.load(std::memory_order_acquire) &&
-                    local_seq >= journal.get_published_index()) break;
+                    local_seq >= journal->get_published_index()) break;
                 cpu_pause();
                 continue;
             }
             while (local_seq < pub) {
-                auto now = std::chrono::high_resolution_clock::now();
-                consume_times[local_seq] = static_cast<uint64_t>(
-                    now.time_since_epoch().count());
-                volatile auto& payload = journal.get_payload<DecodedOrder>(local_seq);
+                consume_times[local_seq] = BenchClock::now().time_since_epoch().count();
+                volatile auto& payload = journal->get_payload<DecodedOrder>(local_seq);
                 (void)payload;
                 local_seq++;
             }
         }
     });
 
-    // Producer with timestamps
     for (size_t i = 0; i < n; i++) {
-        auto now = std::chrono::high_resolution_clock::now();
-        publish_times[i] = static_cast<uint64_t>(now.time_since_epoch().count());
-        journal.publish(i, data.orders[i]);
+        publish_times[i] = BenchClock::now().time_since_epoch().count();
+        journal->publish(i, data.orders[i]);
     }
     done.store(true, std::memory_order_release);
     consumer.join();
 
-    // Calculate latency distribution
-    std::vector<uint64_t> latencies;
-    latencies.reserve(n);
-    for (size_t i = 0; i < n; i++) {
-        if (consume_times[i] > publish_times[i]) {
-            latencies.push_back(consume_times[i] - publish_times[i]);
-        }
-    }
-    std::sort(latencies.begin(), latencies.end());
-
-    if (!latencies.empty()) {
-        auto pct = [&](double p) -> uint64_t {
-            size_t idx = static_cast<size_t>(p * latencies.size());
-            if (idx >= latencies.size()) idx = latencies.size() - 1;
-            return latencies[idx];
-        };
-
-        std::cout << "  Samples: " << latencies.size() << "\n";
-        std::cout << "  P50  : " << pct(0.50) << " ns\n";
-        std::cout << "  P90  : " << pct(0.90) << " ns\n";
-        std::cout << "  P99  : " << pct(0.99) << " ns\n";
-        std::cout << "  P99.9: " << pct(0.999) << " ns\n";
-        std::cout << "  Max  : " << latencies.back() << " ns\n";
-
-        // Record to results
-        std::string extra = "P50=" + std::to_string(pct(0.50)) + "ns "
-                          + "P99=" + std::to_string(pct(0.99)) + "ns "
-                          + "P99.9=" + std::to_string(pct(0.999)) + "ns";
-        double total_ms = static_cast<double>(latencies.back() - latencies.front()) / 1e6;
-        record_result("Latency", "Producer→Consumer (1 thread)", n,
-                     total_ms > 0 ? total_ms : 1.0, extra);
-    }
+    // steady_clock ticks → ns
+    constexpr double tick_ns = 1e9 * BenchClock::period::num / BenchClock::period::den;
+    std::vector<double> lat;
+    lat.reserve(n);
+    for (size_t i = 0; i < n; i++)
+        lat.push_back(static_cast<double>(consume_times[i] - publish_times[i]) * tick_ns);
+    std::sort(lat.begin(), lat.end());
+    g_latency_samples = lat.size();
+    auto pct = [&](double p) {
+        size_t idx = std::min(lat.size() - 1, static_cast<size_t>(p * lat.size()));
+        return lat[idx];
+    };
+    return {pct(0.50), pct(0.90), pct(0.99), pct(0.999), lat.back()};
 }
 
-// ============================================================
-// EXPERIMENT 5: ORDER BOOK COMPUTATION THROUGHPUT
-// Measures raw book update speed (add/execute/delete/replace)
-// ============================================================
+void experiment_latency(const TestData& data) {
+    banner("EXPERIMENT 5: Journal Transit Latency (producer publish → consumer read)");
+    size_t n = std::min(data.orders.size(), size_t(2000000));
+    g_clock_res_ns = observed_clock_resolution_ns();
+    std::cout << "  Clock resolution (observed): " << std::fixed << std::setprecision(2)
+              << g_clock_res_ns << " ns\n";
 
-void experiment_book_throughput(const TestData& data) {
-    std::cout << "\n" << std::string(70, '=') << "\n";
-    std::cout << "EXPERIMENT 5: Order Book Computation Throughput\n";
-    std::cout << std::string(70, '=') << "\n";
+    (void)run_latency_once(data, n);  // warm-up
+    for (int r = 0; r < g_opt.runs; r++) g_latency_runs.push_back(run_latency_once(data, n));
 
-    size_t n = data.orders.size();
-
-    // Single-book sequential (baseline)
-    {
-        OrderBook book;
-        auto start = std::chrono::high_resolution_clock::now();
-        for (size_t i = 0; i < n; i++) {
-            book.apply(data.orders[i]);
-        }
-        auto end = std::chrono::high_resolution_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(end - start).count();
-
-        std::string extra = "adds=" + std::to_string(book.stats().adds)
-                          + " execs=" + std::to_string(book.stats().executes)
-                          + " bbo_chg=" + std::to_string(book.stats().bbo_changes);
-        record_result("Book Compute", "Single book (all symbols, sequential)", n, ms, extra);
-    }
-
-    // Sharded manager sequential
-    {
-        ShardedBookManager manager;
-        auto start = std::chrono::high_resolution_clock::now();
-        for (size_t i = 0; i < n; i++) {
-            manager.apply(data.orders[i]);
-        }
-        auto end = std::chrono::high_resolution_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(end - start).count();
-
-        std::string extra = "symbols=" + std::to_string(manager.symbol_count())
-                          + " msgs=" + std::to_string(manager.total_messages());
-        record_result("Book Compute", "Sharded manager (sequential)", n, ms, extra);
-    }
-
-    // Parallel sharded (pre-partition, then parallel apply)
-    std::vector<int> shard_counts = {2, 4, 8};
-    for (int num_shards : shard_counts) {
-        // Pre-partition orders by shard
-        std::vector<std::vector<DecodedOrder>> partitions(num_shards);
-        for (size_t i = 0; i < n; i++) {
-            uint64_t h = data.orders[i].ticker_key * 0x9E3779B97F4A7C15ULL;
-            h ^= (h >> 33);
-            size_t shard = h % num_shards;
-            partitions[shard].push_back(data.orders[i]);
-        }
-
-        std::vector<ShardedBookManager> managers(num_shards);
-
-        auto start = std::chrono::high_resolution_clock::now();
-
-        std::vector<std::thread> threads;
-        for (int s = 0; s < num_shards; s++) {
-            threads.emplace_back([&, s]() {
-                pin_to_core(s);
-                for (auto& order : partitions[s]) {
-                    managers[s].apply(order);
-                }
-            });
-        }
-        for (auto& t : threads) t.join();
-
-        auto end = std::chrono::high_resolution_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(end - start).count();
-
-        size_t total_processed = 0;
-        for (int s = 0; s < num_shards; s++) {
-            total_processed += managers[s].total_messages();
-        }
-
-        std::string cfg = "Parallel sharded (" + std::to_string(num_shards) + " threads)";
-        std::string extra = "total_processed=" + std::to_string(total_processed);
-        record_result("Book Compute", cfg, n, ms, extra);
-    }
-}
-
-// ============================================================
-// EXPERIMENT 6: BATCHED PUBLISH + CONSUMER CACHING
-// Tests two optimizations that reduce MESI invalidation fan-out:
-// 1. Batched publish: write N payloads, update atomic ONCE
-// 2. Consumer-local caching: load atomic once, drain locally
-// ============================================================
-
-void experiment_batched_journal(const TestData& data) {
-    std::cout << "\n" << std::string(70, '=') << "\n";
-    std::cout << "EXPERIMENT 6: Journal Optimizations (Batched Publish + Cached Read)\n";
-    std::cout << std::string(70, '=') << "\n";
-
-    size_t n = data.orders.size();
-    std::vector<int> thread_counts = {1, 2, 4, 8};
-
-    // --- Baseline: naive publish (atomic store per message) ---
-    std::cout << "\n  [Baseline — atomic store per message, consumer loads per spin]\n";
-    for (int num_consumers : thread_counts) {
-        BroadcastJournal<131072> journal;
-        std::atomic<bool> done{false};
-        std::vector<size_t> consumer_reads(num_consumers, 0);
-
-        auto start = std::chrono::high_resolution_clock::now();
-
-        std::vector<std::thread> consumers;
-        for (int c = 0; c < num_consumers; c++) {
-            consumers.emplace_back([&, c]() {
-                pin_to_core(c + 1);
-                size_t local_seq = 0;
-                while (true) {
-                    size_t pub = journal.get_published_index();
-                    if (local_seq >= pub) {
-                        if (done.load(std::memory_order_acquire)) break;
-                        cpu_pause();
-                        continue;
-                    }
-                    while (local_seq < pub) {
-                        volatile auto& payload = journal.get_payload<DecodedOrder>(local_seq);
-                        (void)payload;
-                        local_seq++;
-                    }
-                }
-                consumer_reads[c] = local_seq;
-            });
-        }
-
-        for (size_t i = 0; i < n; i++) {
-            journal.publish(i, data.orders[i]);
-        }
-        done.store(true, std::memory_order_release);
-
-        for (auto& t : consumers) t.join();
-        auto end = std::chrono::high_resolution_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(end - start).count();
-
-        std::string cfg = "Naive (" + std::to_string(num_consumers) + " consumers)";
-        record_result("Journal Opts", cfg, n, ms);
-    }
-
-    // --- Optimized: batched publish + consumer-local caching ---
-    std::cout << "\n  [Optimized — batch-64 publish + consumer caches available count]\n";
-    for (int num_consumers : thread_counts) {
-        BroadcastJournal<131072> journal;
-        std::atomic<bool> done{false};
-        std::vector<size_t> consumer_reads(num_consumers, 0);
-
-        auto start = std::chrono::high_resolution_clock::now();
-
-        // Consumers with local caching: load atomic ONCE, drain batch locally
-        std::vector<std::thread> consumers;
-        for (int c = 0; c < num_consumers; c++) {
-            consumers.emplace_back([&, c]() {
-                pin_to_core(c + 1);
-                size_t local_seq = 0;
-                size_t cached_published = 0;  // only re-load atomic when drained
-
-                while (true) {
-                    if (local_seq >= cached_published) {
-                        // Only touch the atomic when we've drained everything
-                        cached_published = journal.get_published_index();
-                        if (local_seq >= cached_published) {
-                            if (done.load(std::memory_order_acquire)) break;
-                            cpu_pause();
-                            continue;
-                        }
-                    }
-
-                    // Drain locally — no atomic load in this inner loop
-                    while (local_seq < cached_published) {
-                        volatile auto& payload = journal.get_payload<DecodedOrder>(local_seq);
-                        (void)payload;
-                        local_seq++;
-                    }
-                }
-                consumer_reads[c] = local_seq;
-            });
-        }
-
-        // Producer: batched publish (write 64 payloads, one atomic store)
-        static constexpr size_t BATCH = 64;
-        for (size_t i = 0; i < n; i++) {
-            journal.publish_payload(i, data.orders[i]);
-            if ((i + 1) % BATCH == 0 || i == n - 1) {
-                journal.publish_fence(i + 1);
-            }
-        }
-        done.store(true, std::memory_order_release);
-
-        for (auto& t : consumers) t.join();
-        auto end = std::chrono::high_resolution_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(end - start).count();
-
-        std::string cfg = "Batched-64 + cached (" + std::to_string(num_consumers) + " consumers)";
-        record_result("Journal Opts", cfg, n, ms);
-    }
-}
-
-// ============================================================
-// EXPERIMENT 7: BROADCAST vs ROUTED PIPELINE
-// Compares broadcast (all consumers read all) vs producer-routed
-// (each consumer only reads its shard). Tests scaling efficiency.
-// ============================================================
-
-void experiment_broadcast_vs_routed(const TestData& data) {
-    std::cout << "\n" << std::string(70, '=') << "\n";
-    std::cout << "EXPERIMENT 7: Broadcast Pipeline vs Routed Pipeline\n";
-    std::cout << std::string(70, '=') << "\n";
-
-    size_t n = data.orders.size();
-    std::vector<int> thread_counts = {1, 2, 4, 8};
-
-    std::cout << "\n  [Broadcast — consumers read ALL, filter locally]\n";
-    for (int num_threads : thread_counts) {
-        Pipeline::Config cfg;
-        cfg.num_book_threads = num_threads;
-        cfg.measure_latency = false;
-
-        Pipeline pipeline(cfg);
-        auto results = pipeline.run(data.orders.data(), n);
-
-        std::string config_str = "Broadcast (" + std::to_string(num_threads) + " threads)";
-        std::string extra = "efficiency=" + std::to_string(static_cast<int>(
-            (results.throughput_mpps / (27.62 * num_threads)) * 100)) + "%";
-
-        record_result("Broadcast vs Routed", config_str, n, results.total_time_ms, extra);
-    }
-
-    std::cout << "\n  [Routed — producer routes to per-shard SPSC queues]\n";
-    for (int num_threads : thread_counts) {
-        RoutedPipeline::Config cfg;
-        cfg.num_book_threads = num_threads;
-        cfg.measure_latency = false;
-
-        RoutedPipeline pipeline(cfg);
-        auto results = pipeline.run(data.orders.data(), n);
-
-        std::string config_str = "Routed (" + std::to_string(num_threads) + " threads)";
-        // Compute efficiency vs single-thread routed baseline
-        std::string extra = "per_thread=[";
-        for (size_t t = 0; t < results.thread_message_counts.size(); t++) {
-            if (t > 0) extra += ",";
-            extra += std::to_string(results.thread_message_counts[t]);
-        }
-        extra += "]";
-
-        record_result("Broadcast vs Routed", config_str, n, results.total_time_ms, extra);
+    auto col = [&](double LatencyRun::*f) {
+        std::vector<double> v;
+        for (auto& r : g_latency_runs) v.push_back(r.*f);
+        return summarize(v);
+    };
+    const char* names[] = {"P50", "P90", "P99", "P99.9", "Max"};
+    double LatencyRun::*fields[] = {&LatencyRun::p50, &LatencyRun::p90, &LatencyRun::p99,
+                                    &LatencyRun::p999, &LatencyRun::max};
+    for (int i = 0; i < 5; i++) {
+        auto s = col(fields[i]);
+        std::cout << "  " << std::left << std::setw(6) << names[i] << std::right
+                  << " median " << std::setw(9) << std::setprecision(0) << s.median
+                  << " ns  (min " << s.min << ", max " << s.max << ")\n";
     }
 }
 
@@ -729,103 +599,162 @@ void experiment_broadcast_vs_routed(const TestData& data) {
 // RESULTS OUTPUT
 // ============================================================
 
-void write_results_markdown() {
-    std::ofstream file("../benchmarks.md", std::ios::trunc);
-    if (!file.is_open()) {
-        std::cerr << "Error: Cannot write benchmarks.md\n";
-        return;
-    }
+static std::string fmt(double v, int prec) {
+    std::ostringstream o;
+    o << std::fixed << std::setprecision(prec) << v;
+    return o.str();
+}
 
-    file << "# SIMD NanoRing: Performance Benchmarks\n\n";
-    file << "**Platform:** " <<
+static std::string commas(double v) {
+    std::string s = fmt(v, 0);
+    int insert = static_cast<int>(s.size()) - 3;
+    while (insert > 0) {
+        s.insert(static_cast<size_t>(insert), ",");
+        insert -= 3;
+    }
+    return s;
+}
+
+// Large throughputs get thousands separators; small ones keep two decimals.
+static std::string fmt_mpps(double mpps) {
+    return mpps >= 1000 ? commas(mpps) : fmt(mpps, 2);
+}
+
+static std::string platform_string() {
+    std::string s = cpu_brand();
+    std::string topo = core_topology();
+    if (!topo.empty()) s += " (" + topo + ")";
 #if defined(__aarch64__)
-        "Apple Silicon (ARM64 NEON)"
+    s += ", ARM64 NEON";
 #elif defined(__x86_64__)
-        "x86-64 (AVX2)"
-#else
-        "Unknown"
+    s += ", x86-64 AVX2";
 #endif
-        << "  \n";
-    file << "**Threads available:** " << std::thread::hardware_concurrency() << "  \n";
-    file << "**Compiler:** " <<
+#if defined(__APPLE__)
+    s += ", macOS";
+#elif defined(__linux__)
+    s += ", Linux";
+#endif
+    return s;
+}
+
+static std::string compiler_string() {
 #if defined(__clang__)
-        "Clang " << __clang_major__ << "." << __clang_minor__
+    return "Clang " + std::to_string(__clang_major__) + "." + std::to_string(__clang_minor__);
 #elif defined(__GNUC__)
-        "GCC " << __GNUC__ << "." << __GNUC_MINOR__
+    return "GCC " + std::to_string(__GNUC__) + "." + std::to_string(__GNUC_MINOR__);
 #else
-        "Unknown"
+    return "unknown";
 #endif
-        << "  \n\n";
+}
 
-    file << "## Results\n\n";
-    file << "| Experiment | Configuration | Messages | Time (ms) | Throughput (Mpps) | Notes |\n";
-    file << "| :--- | :--- | ---: | ---: | ---: | :--- |\n";
-
-    for (const auto& r : all_results) {
-        file << "| " << r.name
-             << " | " << r.config
-             << " | " << r.messages
-             << " | " << std::fixed << std::setprecision(2) << r.time_ms
-             << " | " << std::fixed << std::setprecision(2) << r.throughput_mpps
-             << " | " << r.extra
-             << " |\n";
+bool write_results_markdown() {
+    std::ofstream f(g_opt.out, std::ios::trunc);
+    if (!f.is_open()) {
+        std::cerr << "Error: cannot write " << g_opt.out << "\n";
+        return false;
     }
 
-    file << "\n## Analysis\n\n";
-    file << "### Data-Level Parallelism (SIMD)\n";
-    file << "The vectorized decoder processes 4 messages per instruction using ";
-    file <<
-#if defined(__aarch64__)
-        "ARM NEON 128-bit"
-#else
-        "Intel AVX2 256-bit"
-#endif
-        ;
-    file << " registers.\n";
-    file << "Byte-swap operations (big-endian ITCH → little-endian host) are vectorized.\n\n";
-    file << "### Pipeline Parallelism\n";
-    file << "Three-stage pipeline: SIMD Decoder → Broadcast Journal → Sharded Order Books.\n";
-    file << "Each stage runs on dedicated cores with zero shared mutable state between book threads.\n\n";
-    file << "### Concurrency Scaling\n";
-    file << "Symbol-hash sharding eliminates cross-thread contention entirely.\n";
-    file << "Broadcast journal keeps index cache line in MESI Shared state (read-only consumers).\n";
+    f << "# SIMD NanoRing: Performance Benchmarks\n\n";
+    f << "> Generated by `run_experiments`. Do not edit by hand — "
+         "README tables are copied from this file by `tools/update_readme.py`.\n\n";
 
-    file.close();
-    std::cout << "\n[System] Results written to benchmarks.md\n";
+    f << "<!-- BENCH:env:BEGIN -->\n";
+    f << "**Platform:** " << platform_string() << "  \n";
+    f << "**Compiler:** " << compiler_string() << ", `-O3 -march=native`  \n";
+    f << "**Workload:** " << commas(static_cast<double>(g_opt.messages))
+      << " synthetic messages, 64 symbols (60% Add / 20% Execute / 10% Delete / 10% Replace)  \n";
+    f << "**Method:** each configuration runs once as a discarded warm-up, then "
+      << g_opt.runs << " timed runs. Throughput is computed from the **median** time. "
+      << "CV = stddev / mean.  \n";
+#if defined(__APPLE__)
+    f << "**Caveat:** macOS cannot pin threads to cores, and this CPU mixes performance "
+         "and efficiency cores, so multi-threaded rows may include threads scheduled on E-cores.\n";
+#endif
+    f << "<!-- BENCH:env:END -->\n\n";
+
+    for (const auto& sec : g_sections) {
+        f << "## " << sec.title << "\n\n";
+        f << "<!-- BENCH:" << sec.key << ":BEGIN -->\n";
+        f << "| Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |\n";
+        f << "| :--- | ---: | ---: | ---: | ---: | ---: | :--- |\n";
+        for (const auto& r : sec.rows) {
+            double mpps = (r.messages / 1e6) / (r.st.median / 1000.0);
+            f << "| " << r.config << " | " << fmt(r.st.median, 2) << " | " << fmt(r.st.min, 2)
+              << " | " << fmt(r.st.cv_pct(), 1) << "% | " << fmt_mpps(mpps)
+              << " | " << (r.ref_median_ms > 0 ? fmt(r.ref_median_ms / r.st.median, 2) + "x" : "—")
+              << " | " << r.extra << " |\n";
+        }
+        f << "\n*vs baseline: " << sec.baseline_desc << ".*\n";
+        f << "<!-- BENCH:" << sec.key << ":END -->\n\n";
+    }
+
+    if (!g_latency_runs.empty()) {
+        f << "## Journal Transit Latency (producer publish → consumer read)\n\n";
+        f << "<!-- BENCH:latency:BEGIN -->\n";
+        f << "| Percentile | Median of runs (ns) | Min (ns) | Max (ns) |\n";
+        f << "| :--- | ---: | ---: | ---: |\n";
+        const char* names[] = {"P50", "P90", "P99", "P99.9", "Max"};
+        double LatencyRun::*fields[] = {&LatencyRun::p50, &LatencyRun::p90, &LatencyRun::p99,
+                                        &LatencyRun::p999, &LatencyRun::max};
+        for (int i = 0; i < 5; i++) {
+            std::vector<double> v;
+            for (auto& r : g_latency_runs) v.push_back(r.*fields[i]);
+            auto s = summarize(v);
+            f << "| " << names[i] << " | " << commas(s.median) << " | " << commas(s.min)
+              << " | " << commas(s.max) << " |\n";
+        }
+        f << "\n*" << commas(static_cast<double>(g_latency_samples)) << " samples per run, "
+          << g_opt.runs << " runs, 1 consumer, unbatched publish. "
+          << "Observed clock resolution: **" << fmt(g_clock_res_ns, 2) << " ns**. "
+          << "Any value within ~2 ticks of the resolution is timer quantization, not a "
+             "real measurement; sub-tick latency needs `rdtsc`/`cntvct` (planned).*\n";
+        f << "<!-- BENCH:latency:END -->\n";
+    }
+
+    std::cout << "\n[System] Results written to " << g_opt.out << "\n";
+    return true;
 }
 
 // ============================================================
 // MAIN
 // ============================================================
 
-int main() {
-    std::cout << "SIMD NanoRing — Experiment Suite\n";
-    std::cout << "================================\n";
-    std::cout << "Platform: " <<
-#if defined(__aarch64__)
-        "ARM64 (NEON)"
-#elif defined(__x86_64__)
-        "x86-64 (AVX2)"
-#else
-        "Scalar"
-#endif
-        << "\n";
-    std::cout << "Hardware threads: " << std::thread::hardware_concurrency() << "\n";
+static void usage(const char* argv0) {
+    std::cerr << "usage: " << argv0 << " [--runs N] [--messages M] [--out PATH]\n"
+              << "  --runs N       timed runs per configuration after 1 warm-up (default 10)\n"
+              << "  --messages M   messages per run (default 20000000)\n"
+              << "  --out PATH     markdown output (default <repo>/benchmarks.md)\n";
+}
 
-    const size_t NUM_MESSAGES = 20000000;
-    std::cout << "\nGenerating " << NUM_MESSAGES / 1000000 << "M test messages...\n";
-    auto data = generate_test_data(NUM_MESSAGES);
-    std::cout << "Data generated. Running experiments...\n";
+int main(int argc, char* argv[]) {
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) { usage(argv[0]); std::exit(2); }
+            return argv[++i];
+        };
+        if (a == "--runs") g_opt.runs = std::stoi(next());
+        else if (a == "--messages") g_opt.messages = std::stoull(next());
+        else if (a == "--out") g_opt.out = next();
+        else { usage(argv[0]); return a == "-h" || a == "--help" ? 0 : 2; }
+    }
+    if (g_opt.runs < 1 || g_opt.messages < 1000) { usage(argv[0]); return 2; }
+
+    std::cout << "SIMD NanoRing — Experiment Suite\n";
+    std::cout << "Platform: " << platform_string() << "\n";
+    std::cout << "Compiler: " << compiler_string() << "\n";
+    std::cout << "Runs per config: 1 warm-up + " << g_opt.runs << " timed\n";
+
+    std::cout << "\nGenerating " << g_opt.messages << " test messages...\n";
+    auto data = generate_test_data(g_opt.messages);
+    g_symbols = unique_tickers(data.orders.data(), data.orders.size());
+    std::cout << "Symbols: " << g_symbols.size() << "\n";
 
     experiment_simd_decode(data);
-    experiment_broadcast_scaling(data);
-    experiment_pipeline_scaling(data);
-    experiment_latency(data);
+    experiment_journal(data);
+    experiment_pipeline(data);
     experiment_book_throughput(data);
-    experiment_batched_journal(data);
-    experiment_broadcast_vs_routed(data);
+    experiment_latency(data);
 
-    write_results_markdown();
-
-    return 0;
+    return write_results_markdown() ? 0 : 1;
 }

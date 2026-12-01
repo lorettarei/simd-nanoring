@@ -26,13 +26,25 @@ struct LiveOrder {
 // no pointer chasing. Typical lookup: 1 cache miss (vs 3+ for std::unordered_map).
 class FlatOrderMap {
 public:
-    static constexpr size_t DEFAULT_CAPACITY = 1 << 20; // 1M slots (~24MB)
+    static constexpr size_t DEFAULT_CAPACITY = 1 << 20; // 1M slots (~24MB), used by active books
+    static constexpr size_t INITIAL_CAPACITY = 16;      // until reserve() / growth
     static constexpr uint64_t EMPTY = 0;
     static constexpr uint64_t TOMBSTONE = ~uint64_t(0);
 
-    FlatOrderMap() : capacity_(DEFAULT_CAPACITY), mask_(capacity_ - 1), size_(0) {
+    // Starts tiny so that idle books (most of a shard's 512 slots) cost
+    // ~400 bytes instead of 24MB. Active books call reserve() up front.
+    FlatOrderMap() : capacity_(INITIAL_CAPACITY), mask_(capacity_ - 1), size_(0) {
         slots_.resize(capacity_);
     }
+
+    // Grow to at least `min_capacity` slots (rounded up to a power of 2).
+    void reserve(size_t min_capacity) {
+        size_t cap = capacity_;
+        while (cap < min_capacity) cap *= 2;
+        if (cap != capacity_) rehash_to(cap);
+    }
+
+    size_t capacity() const { return capacity_; }
 
     LiveOrder* find(uint64_t order_ref) {
         size_t idx = hash(order_ref) & mask_;
@@ -92,8 +104,9 @@ private:
         return static_cast<size_t>(key);
     }
 
-    void rehash() {
-        size_t new_cap = capacity_ * 2;
+    void rehash() { rehash_to(capacity_ * 2); }
+
+    void rehash_to(size_t new_cap) {
         std::vector<LiveOrder> new_slots(new_cap);
         size_t new_mask = new_cap - 1;
 
@@ -155,6 +168,9 @@ public:
     size_t bid_depth() const { return bid_level_count_; }
     size_t ask_depth() const { return ask_level_count_; }
     const Stats& stats() const { return stats_; }
+
+    // Pre-size the live-order map so growth/allocation happens before timing.
+    void reserve_orders(size_t n = FlatOrderMap::DEFAULT_CAPACITY) { live_orders_.reserve(n); }
 
 private:
     std::array<PriceLevel, MAX_LEVELS> bid_levels_{};
@@ -362,6 +378,12 @@ public:
     size_t total_messages() const { return total_messages_; }
     size_t symbol_count() const { return book_count_; }
 
+    // Create the book for `ticker_key` ahead of time (e.g. from the ITCH
+    // Stock Directory before the open) so its 24MB order map is allocated
+    // outside the measured region. Unregistered symbols still work: they are
+    // created on first sight, with the same capacity, inside apply().
+    void register_symbol(uint64_t ticker_key) { (void)find_or_insert_symbol(ticker_key); }
+
     const OrderBook* get_book(uint64_t ticker_key) const {
         size_t mask = SYMBOL_MAP_CAPACITY - 1;
         size_t idx = symbol_hash(ticker_key) & mask;
@@ -398,6 +420,7 @@ private:
                 if (book_count_ >= MAX_SYMBOLS_PER_SHARD) return FULL;
                 symbol_keys_[idx] = ticker_key;
                 symbol_vals_[idx] = book_count_;
+                books_[book_count_].reserve_orders();
                 book_count_++;
                 return symbol_vals_[idx];
             }

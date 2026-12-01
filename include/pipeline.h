@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <algorithm>
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -63,6 +64,17 @@ struct LatencyTracker {
     }
 };
 
+// Distinct ticker keys in an order stream — the "symbol universe". Real ITCH
+// feeds announce this via Stock Directory ('R') messages before the open.
+inline std::vector<uint64_t> unique_tickers(const DecodedOrder* orders, size_t n) {
+    std::vector<uint64_t> keys;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t k = orders[i].ticker_key;
+        if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
+    }
+    return keys;
+}
+
 // The broadcast journal carrying decoded orders between pipeline stages
 using OrderJournal = BroadcastJournal<131072>;  // 128K slot ring
 
@@ -74,6 +86,9 @@ public:
         size_t num_symbols = 64;       // total symbols in universe
         size_t decode_batch_size = 256; // messages decoded before publishing
         bool measure_latency = true;
+        // If set, books for these symbols are created (and their order maps
+        // allocated) before the clock starts.
+        const std::vector<uint64_t>* symbols = nullptr;
     };
 
     struct Results {
@@ -116,6 +131,9 @@ public:
             h ^= (h >> 33);
             return h % config_.num_book_threads;
         };
+
+        if (config_.symbols)
+            for (uint64_t k : *config_.symbols) shard_managers[get_shard(k)].register_symbol(k);
 
         // --- STAGE 2: Book Builder Threads ---
         auto start_time = std::chrono::high_resolution_clock::now();

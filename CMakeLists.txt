@@ -34,6 +34,8 @@ target_link_libraries(simd_nanoring Threads::Threads)
 add_executable(run_experiments src/experiments.cpp)
 target_include_directories(run_experiments PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(run_experiments Threads::Threads)
+# Default output path for benchmarks.md, independent of the working directory
+target_compile_definitions(run_experiments PRIVATE NANORING_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
 # Mock data generator (kept for compatibility)
 add_executable(generate_data tools/generator.cpp)
