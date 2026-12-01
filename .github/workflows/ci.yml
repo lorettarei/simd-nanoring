@@ -37,6 +37,15 @@ jobs:
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DNANORING_FUZZ_MESSAGES=${{ matrix.fuzz }}
 
+      # Each header must compile on its own (catches missing includes that
+      # another platform's standard library happens to pull in transitively).
+      - name: Headers are self-contained
+        run: |
+          for h in include/*.h tests/reference_book.h tests/test_util.h; do
+            echo "#include \"$(basename "$h")\"" |
+              ${{ matrix.cxx }} -std=c++17 -Wall -Wextra -Wpedantic -Werror -Iinclude -Itests -x c++ -fsyntax-only - || exit 1
+          done
+
       - name: Build
         run: cmake --build build -j4
 

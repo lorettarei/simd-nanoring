@@ -1,5 +1,6 @@
 #pragma once
 #include "itch_messages.h"
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <array>
@@ -293,11 +294,11 @@ private:
     // Bid levels: sorted descending (best bid first).
     // Ask levels: sorted ascending (best ask first).
     // Returns index where price is found, or insertion point (as negative - 1).
-    static ssize_t binary_find(const std::vector<PriceLevel>& levels, uint32_t price,
+    static std::ptrdiff_t binary_find(const std::vector<PriceLevel>& levels, uint32_t price,
                                bool descending) {
-        ssize_t lo = 0, hi = static_cast<ssize_t>(levels.size()) - 1;
+        std::ptrdiff_t lo = 0, hi = static_cast<std::ptrdiff_t>(levels.size()) - 1;
         while (lo <= hi) {
-            ssize_t mid = (lo + hi) >> 1;
+            std::ptrdiff_t mid = (lo + hi) >> 1;
             if (levels[mid].price == price) return mid;
             bool go_right = descending ? (levels[mid].price > price)
                                        : (levels[mid].price < price);
@@ -309,14 +310,14 @@ private:
 
     static void add_to_levels(std::vector<PriceLevel>& levels, uint32_t price,
                               uint32_t shares, bool descending) {
-        ssize_t idx = binary_find(levels, price, descending);
+        std::ptrdiff_t idx = binary_find(levels, price, descending);
         if (idx >= 0) {
             levels[idx].total_shares += shares;
             levels[idx].order_count++;
             return;
         }
         size_t insert_pos = static_cast<size_t>(-(idx + 1));
-        levels.insert(levels.begin() + static_cast<ptrdiff_t>(insert_pos), PriceLevel{price, shares, 1});
+        levels.insert(levels.begin() + static_cast<std::ptrdiff_t>(insert_pos), PriceLevel{price, shares, 1});
     }
 
     // Take `shares` out of the level at `price`. `order_done` means the order
@@ -324,7 +325,7 @@ private:
     // removed once its last order is gone.
     static void remove_from_levels(std::vector<PriceLevel>& levels, uint32_t price,
                                    uint32_t shares, bool order_done, bool descending) {
-        ssize_t idx = binary_find(levels, price, descending);
+        std::ptrdiff_t idx = binary_find(levels, price, descending);
         if (idx < 0) return;
 
         PriceLevel& lv = levels[static_cast<size_t>(idx)];
