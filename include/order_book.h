@@ -24,12 +24,15 @@ struct LiveOrder {
 // Open-addressing hash map with linear probing.
 // All entries stored inline in one contiguous allocation — no heap nodes,
 // no pointer chasing. Typical lookup: 1 cache miss (vs 3+ for std::unordered_map).
+//
+// Deletion uses backward shift (no tombstones): after removing an entry, any
+// later entry in the same probe run that could live earlier is moved back
+// into the hole. Probe runs therefore stay as short as the live load factor
+// allows, no matter how much insert/erase churn the map has seen.
 class FlatOrderMap {
 public:
     static constexpr size_t DEFAULT_CAPACITY = 1 << 20; // 1M slots (~24MB), used by active books
     static constexpr size_t INITIAL_CAPACITY = 16;      // until reserve() / growth
-    static constexpr uint64_t EMPTY = 0;
-    static constexpr uint64_t TOMBSTONE = ~uint64_t(0);
 
     // Starts tiny so that idle books (most of a shard's 512 slots) cost
     // ~400 bytes instead of 24MB. Active books call reserve() up front.
@@ -45,31 +48,25 @@ public:
     }
 
     size_t capacity() const { return capacity_; }
+    size_t size() const { return size_; }
 
     LiveOrder* find(uint64_t order_ref) {
         size_t idx = hash(order_ref) & mask_;
-        for (size_t probe = 0; probe < capacity_; probe++) {
+        for (;;) {  // terminates: load factor < 75% guarantees an empty slot
             LiveOrder& slot = slots_[idx];
-            if (!slot.occupied && slot.order_ref == EMPTY) return nullptr;
-            if (slot.occupied && slot.order_ref == order_ref) return &slot;
+            if (!slot.occupied) return nullptr;
+            if (slot.order_ref == order_ref) return &slot;
             idx = (idx + 1) & mask_;
         }
-        return nullptr;
     }
 
     void insert(uint64_t order_ref, const LiveOrder& order) {
-        if (size_ * 4 >= capacity_ * 3) rehash();
+        if ((size_ + 1) * 4 > capacity_ * 3) rehash_to(capacity_ * 2);
         size_t idx = hash(order_ref) & mask_;
         for (;;) {
             LiveOrder& slot = slots_[idx];
-            if (!slot.occupied) {
-                slot = order;
-                slot.order_ref = order_ref;
-                slot.occupied = true;
-                size_++;
-                return;
-            }
-            if (slot.order_ref == order_ref) {
+            if (!slot.occupied || slot.order_ref == order_ref) {
+                if (!slot.occupied) size_++;
                 slot = order;
                 slot.order_ref = order_ref;
                 slot.occupied = true;
@@ -80,21 +77,29 @@ public:
     }
 
     void erase(uint64_t order_ref) {
-        size_t idx = hash(order_ref) & mask_;
-        for (size_t probe = 0; probe < capacity_; probe++) {
-            LiveOrder& slot = slots_[idx];
-            if (!slot.occupied && slot.order_ref == EMPTY) return;
-            if (slot.occupied && slot.order_ref == order_ref) {
-                slot.occupied = false;
-                slot.order_ref = TOMBSTONE;
-                size_--;
-                return;
-            }
-            idx = (idx + 1) & mask_;
+        size_t hole = hash(order_ref) & mask_;
+        for (;;) {
+            if (!slots_[hole].occupied) return;  // not present
+            if (slots_[hole].order_ref == order_ref) break;
+            hole = (hole + 1) & mask_;
         }
+        size_--;
+        // Backward shift: walk the rest of the run; an entry may move into the
+        // hole only if its home slot is not cyclically inside (hole, j].
+        size_t j = hole;
+        for (;;) {
+            j = (j + 1) & mask_;
+            if (!slots_[j].occupied) break;
+            size_t home = hash(slots_[j].order_ref) & mask_;
+            bool stays = (hole <= j) ? (hole < home && home <= j) : (hole < home || home <= j);
+            if (stays) continue;
+            slots_[hole] = slots_[j];
+            hole = j;
+        }
+        slots_[hole].occupied = false;
     }
 
-private:
+    // Public so tests can construct deliberate collisions.
     static inline size_t hash(uint64_t key) {
         key ^= key >> 33;
         key *= 0xff51afd7ed558ccdULL;
@@ -104,8 +109,7 @@ private:
         return static_cast<size_t>(key);
     }
 
-    void rehash() { rehash_to(capacity_ * 2); }
-
+private:
     void rehash_to(size_t new_cap) {
         std::vector<LiveOrder> new_slots(new_cap);
         size_t new_mask = new_cap - 1;
@@ -132,7 +136,14 @@ private:
 // Maintains top-of-book (BBO) for signal generation
 class OrderBook {
 public:
-    static constexpr size_t MAX_LEVELS = 256;
+    // Levels are a sorted vector, best price first. The initial reservation
+    // covers typical depth; deeper books grow instead of dropping levels.
+    static constexpr size_t RESERVED_LEVELS = 256;
+
+    OrderBook() {
+        bid_levels_.reserve(RESERVED_LEVELS);
+        ask_levels_.reserve(RESERVED_LEVELS);
+    }
 
     struct Stats {
         uint64_t adds = 0;
@@ -165,18 +176,20 @@ public:
         if (best_ask_price_ == 0 || best_bid_price_ == 0) return 0;
         return best_ask_price_ - best_bid_price_;
     }
-    size_t bid_depth() const { return bid_level_count_; }
-    size_t ask_depth() const { return ask_level_count_; }
+    size_t bid_depth() const { return bid_levels_.size(); }
+    size_t ask_depth() const { return ask_levels_.size(); }
     const Stats& stats() const { return stats_; }
+
+    // Snapshot of one side, best price first (for tests / inspection).
+    std::vector<PriceLevel> levels(char side) const { return side == 'B' ? bid_levels_ : ask_levels_; }
+    size_t live_order_count() const { return live_orders_.size(); }
 
     // Pre-size the live-order map so growth/allocation happens before timing.
     void reserve_orders(size_t n = FlatOrderMap::DEFAULT_CAPACITY) { live_orders_.reserve(n); }
 
 private:
-    std::array<PriceLevel, MAX_LEVELS> bid_levels_{};
-    std::array<PriceLevel, MAX_LEVELS> ask_levels_{};
-    size_t bid_level_count_ = 0;
-    size_t ask_level_count_ = 0;
+    std::vector<PriceLevel> bid_levels_;  // descending: best bid first
+    std::vector<PriceLevel> ask_levels_;  // ascending: best ask first
 
     uint32_t best_bid_price_ = 0;
     uint32_t best_ask_price_ = 0;
@@ -191,13 +204,13 @@ private:
         live_orders_.insert(order.order_ref, lo);
 
         if (order.side == 'B') {
-            add_to_levels(bid_levels_, bid_level_count_, order.price, order.shares, true);
+            add_to_levels(bid_levels_, order.price, order.shares, true);
             if (order.price > best_bid_price_) {
                 best_bid_price_ = order.price;
                 stats_.bbo_changes++;
             }
         } else {
-            add_to_levels(ask_levels_, ask_level_count_, order.price, order.shares, false);
+            add_to_levels(ask_levels_, order.price, order.shares, false);
             if (best_ask_price_ == 0 || order.price < best_ask_price_) {
                 best_ask_price_ = order.price;
                 stats_.bbo_changes++;
@@ -213,10 +226,13 @@ private:
         uint32_t exec_shares = order.shares;
         if (exec_shares > lo->remaining_shares) exec_shares = lo->remaining_shares;
 
+        // A partial fill reduces the level's shares; only a full fill removes
+        // the order from the level's order count.
+        bool order_done = exec_shares == lo->remaining_shares;
         if (lo->side == 'B') {
-            remove_from_levels(bid_levels_, bid_level_count_, lo->price, exec_shares, true);
+            remove_from_levels(bid_levels_, lo->price, exec_shares, order_done, true);
         } else {
-            remove_from_levels(ask_levels_, ask_level_count_, lo->price, exec_shares, false);
+            remove_from_levels(ask_levels_, lo->price, exec_shares, order_done, false);
         }
 
         lo->remaining_shares -= exec_shares;
@@ -234,9 +250,9 @@ private:
         if (!lo) return;
 
         if (lo->side == 'B') {
-            remove_from_levels(bid_levels_, bid_level_count_, lo->price, lo->remaining_shares, true);
+            remove_from_levels(bid_levels_, lo->price, lo->remaining_shares, true, true);
         } else {
-            remove_from_levels(ask_levels_, ask_level_count_, lo->price, lo->remaining_shares, false);
+            remove_from_levels(ask_levels_, lo->price, lo->remaining_shares, true, false);
         }
 
         char side = lo->side;
@@ -254,9 +270,9 @@ private:
 
         // Remove old
         if (side == 'B') {
-            remove_from_levels(bid_levels_, bid_level_count_, lo->price, lo->remaining_shares, true);
+            remove_from_levels(bid_levels_, lo->price, lo->remaining_shares, true, true);
         } else {
-            remove_from_levels(ask_levels_, ask_level_count_, lo->price, lo->remaining_shares, false);
+            remove_from_levels(ask_levels_, lo->price, lo->remaining_shares, true, false);
         }
         live_orders_.erase(order.order_ref);
 
@@ -265,9 +281,9 @@ private:
         live_orders_.insert(order.new_order_ref, new_lo);
 
         if (side == 'B') {
-            add_to_levels(bid_levels_, bid_level_count_, order.price, order.shares, true);
+            add_to_levels(bid_levels_, order.price, order.shares, true);
         } else {
-            add_to_levels(ask_levels_, ask_level_count_, order.price, order.shares, false);
+            add_to_levels(ask_levels_, order.price, order.shares, false);
         }
 
         recalculate_bbo_full();
@@ -277,9 +293,9 @@ private:
     // Bid levels: sorted descending (best bid first).
     // Ask levels: sorted ascending (best ask first).
     // Returns index where price is found, or insertion point (as negative - 1).
-    static ssize_t binary_find(const std::array<PriceLevel, MAX_LEVELS>& levels,
-                               size_t count, uint32_t price, bool descending) {
-        ssize_t lo = 0, hi = static_cast<ssize_t>(count) - 1;
+    static ssize_t binary_find(const std::vector<PriceLevel>& levels, uint32_t price,
+                               bool descending) {
+        ssize_t lo = 0, hi = static_cast<ssize_t>(levels.size()) - 1;
         while (lo <= hi) {
             ssize_t mid = (lo + hi) >> 1;
             if (levels[mid].price == price) return mid;
@@ -291,42 +307,30 @@ private:
         return -(lo + 1); // insertion point encoded as negative
     }
 
-    void add_to_levels(std::array<PriceLevel, MAX_LEVELS>& levels, size_t& count,
-                       uint32_t price, uint32_t shares, bool descending) {
-        ssize_t idx = binary_find(levels, count, price, descending);
+    static void add_to_levels(std::vector<PriceLevel>& levels, uint32_t price,
+                              uint32_t shares, bool descending) {
+        ssize_t idx = binary_find(levels, price, descending);
         if (idx >= 0) {
             levels[idx].total_shares += shares;
             levels[idx].order_count++;
             return;
         }
-        if (count >= MAX_LEVELS) return;
-
-        // Insert at sorted position
         size_t insert_pos = static_cast<size_t>(-(idx + 1));
-        // Shift elements right to make room
-        for (size_t i = count; i > insert_pos; i--) {
-            levels[i] = levels[i - 1];
-        }
-        levels[insert_pos] = {price, shares, 1};
-        count++;
+        levels.insert(levels.begin() + static_cast<ptrdiff_t>(insert_pos), PriceLevel{price, shares, 1});
     }
 
-    void remove_from_levels(std::array<PriceLevel, MAX_LEVELS>& levels, size_t& count,
-                            uint32_t price, uint32_t shares, bool descending) {
-        ssize_t idx = binary_find(levels, count, price, descending);
+    // Take `shares` out of the level at `price`. `order_done` means the order
+    // itself leaves the book (full fill, delete, replace). The level is
+    // removed once its last order is gone.
+    static void remove_from_levels(std::vector<PriceLevel>& levels, uint32_t price,
+                                   uint32_t shares, bool order_done, bool descending) {
+        ssize_t idx = binary_find(levels, price, descending);
         if (idx < 0) return;
 
-        size_t i = static_cast<size_t>(idx);
-        if (shares >= levels[i].total_shares) {
-            // Remove level: shift elements left
-            for (size_t j = i; j + 1 < count; j++) {
-                levels[j] = levels[j + 1];
-            }
-            count--;
-        } else {
-            levels[i].total_shares -= shares;
-            levels[i].order_count--;
-        }
+        PriceLevel& lv = levels[static_cast<size_t>(idx)];
+        lv.total_shares -= shares;
+        if (order_done) lv.order_count--;
+        if (lv.order_count == 0) levels.erase(levels.begin() + idx);
     }
 
     void recalculate_bbo(char side, uint32_t removed_price) {
@@ -347,12 +351,12 @@ private:
 
     // Sorted descending — best bid is simply the first valid level
     void recalculate_best_bid() {
-        best_bid_price_ = (bid_level_count_ > 0) ? bid_levels_[0].price : 0;
+        best_bid_price_ = bid_levels_.empty() ? 0 : bid_levels_[0].price;
     }
 
     // Sorted ascending — best ask is simply the first valid level
     void recalculate_best_ask() {
-        best_ask_price_ = (ask_level_count_ > 0) ? ask_levels_[0].price : 0;
+        best_ask_price_ = ask_levels_.empty() ? 0 : ask_levels_[0].price;
     }
 };
 
@@ -383,6 +387,13 @@ public:
     // outside the measured region. Unregistered symbols still work: they are
     // created on first sight, with the same capacity, inside apply().
     void register_symbol(uint64_t ticker_key) { (void)find_or_insert_symbol(ticker_key); }
+
+    // fn(ticker_key, const OrderBook&) for every symbol this shard owns.
+    template <typename F>
+    void for_each_book(F&& fn) const {
+        for (size_t i = 0; i < SYMBOL_MAP_CAPACITY; i++)
+            if (symbol_vals_[i] != EMPTY_VAL) fn(symbol_keys_[i], books_[symbol_vals_[i]]);
+    }
 
     const OrderBook* get_book(uint64_t ticker_key) const {
         size_t mask = SYMBOL_MAP_CAPACITY - 1;

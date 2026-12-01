@@ -13,25 +13,34 @@ jobs:
           - name: linux-x86_64-gcc
             os: ubuntu-24.04
             cxx: g++
+            fuzz: 100000000   # the full 100M-message differential fuzz
           - name: linux-x86_64-clang
             os: ubuntu-24.04
             cxx: clang++
+            fuzz: 10000000
           - name: macos-arm64-clang
             os: macos-latest
             cxx: clang++
+            fuzz: 10000000
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
 
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DNANORING_FUZZ_MESSAGES=${{ matrix.fuzz }}
 
       - name: Build
         run: cmake --build build -j4
 
-      # Smoke tests only: CI runners are shared VMs, so their timings mean
-      # nothing. These just prove every code path runs to completion.
+      - name: Tests (unit, concurrency, differential fuzz)
+        run: ctest --test-dir build --output-on-failure
+
+      # Smoke runs only: CI runners are shared VMs, so their timings mean
+      # nothing. These just prove every benchmark path runs to completion.
       - name: Smoke - pipeline demo
         run: ./build/simd_nanoring 2 200000
 
@@ -47,3 +56,48 @@ jobs:
         run: |
           cp README.md "$RUNNER_TEMP/README.md"
           python3 tools/update_readme.py --bench "$RUNNER_TEMP/bench.md" --readme "$RUNNER_TEMP/README.md"
+
+  sanitizers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: asan-ubsan-linux-gcc
+            os: ubuntu-24.04
+            cxx: g++
+            sanitize: address,undefined
+          - name: asan-ubsan-macos-clang
+            os: macos-latest
+            cxx: clang++
+            sanitize: address,undefined
+          - name: tsan-linux-clang
+            os: ubuntu-24.04
+            cxx: clang++
+            sanitize: thread
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    env:
+      ASAN_OPTIONS: abort_on_error=1  # LeakSanitizer is on by default on Linux
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+    steps:
+      - uses: actions/checkout@v5
+
+      # Ubuntu 24.04 kernels use 32 bits of mmap ASLR entropy, which TSan's
+      # shadow-memory layout cannot handle ("unexpected memory mapping").
+      - name: Reduce ASLR entropy for TSan
+        if: matrix.sanitize == 'thread'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DNANORING_SANITIZE=${{ matrix.sanitize }}
+          -DNANORING_FUZZ_MESSAGES=2000000
+
+      - name: Build tests
+        run: cmake --build build -j4 --target test_units test_concurrency fuzz_book
+
+      - name: Tests under ${{ matrix.sanitize }}
+        run: ctest --test-dir build --output-on-failure

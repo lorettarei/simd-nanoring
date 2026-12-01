@@ -22,6 +22,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|AppleClang")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-gnu-anonymous-struct -Wno-nested-anon-types")
 endif()
 
+# ------------------------------------------------------------------
+# Sanitizers: -DNANORING_SANITIZE=address,undefined  or  =thread
+# ------------------------------------------------------------------
+set(NANORING_SANITIZE "" CACHE STRING "Sanitizers to enable (e.g. address,undefined or thread)")
+if(NANORING_SANITIZE)
+    message(STATUS "Sanitizers: ${NANORING_SANITIZE}")
+    add_compile_options(-fsanitize=${NANORING_SANITIZE} -fno-sanitize-recover=all
+                        -fno-omit-frame-pointer -g -O1)
+    add_link_options(-fsanitize=${NANORING_SANITIZE})
+endif()
+
 # Threading
 find_package(Threads REQUIRED)
 
@@ -40,3 +51,19 @@ target_compile_definitions(run_experiments PRIVATE NANORING_SOURCE_DIR="${CMAKE_
 # Mock data generator (kept for compatibility)
 add_executable(generate_data tools/generator.cpp)
 target_include_directories(generate_data PRIVATE ${CMAKE_SOURCE_DIR}/include)
+
+# ------------------------------------------------------------------
+# Tests (ctest)
+# ------------------------------------------------------------------
+enable_testing()
+
+foreach(t test_units test_concurrency fuzz_book)
+    add_executable(${t} tests/${t}.cpp)
+    target_include_directories(${t} PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/tests)
+    target_link_libraries(${t} Threads::Threads)
+endforeach()
+
+set(NANORING_FUZZ_MESSAGES 2000000 CACHE STRING "Messages for the fuzz_book ctest entry")
+add_test(NAME units COMMAND test_units)
+add_test(NAME concurrency COMMAND test_concurrency)
+add_test(NAME fuzz_book COMMAND fuzz_book --messages ${NANORING_FUZZ_MESSAGES})

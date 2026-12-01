@@ -8,26 +8,7 @@
 #include "itch_messages.h"
 #include "simd_decoder.h"
 #include "pipeline.h"
-
-static const char* TICKERS[] = {
-    "AAPL    ", "MSFT    ", "TSLA    ", "GOOG    ",
-    "AMZN    ", "NFLX    ", "META    ", "NVDA    ",
-    "AMD     ", "INTC    ", "JPM     ", "BAC     ",
-    "WMT     ", "DIS     ", "ORCL    ", "CRM     ",
-    "PYPL    ", "UBER    ", "SQ      ", "SNAP    ",
-    "BABA    ", "JD      ", "PDD     ", "NIO     ",
-    "PLTR    ", "COIN    ", "HOOD    ", "SOFI    ",
-    "RIVN    ", "LCID    ", "F       ", "GM      ",
-    "BA      ", "LMT     ", "RTX     ", "NOC     ",
-    "XOM     ", "CVX     ", "COP     ", "SLB     ",
-    "PFE     ", "JNJ     ", "UNH     ", "ABBV    ",
-    "MRK     ", "LLY     ", "TMO     ", "ABT     ",
-    "V       ", "MA      ", "AXP     ", "GS      ",
-    "MS      ", "C       ", "WFC     ", "USB     ",
-    "T       ", "VZ      ", "TMUS    ", "CMCSA   ",
-    "ROKU    ", "SPOT    ", "ZM      ", "DOCU    "
-};
-static constexpr size_t NUM_TICKERS = sizeof(TICKERS) / sizeof(TICKERS[0]);
+#include "order_flow_generator.h"
 
 int main(int argc, char* argv[]) {
     size_t num_messages = 20000000;
@@ -42,7 +23,7 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[Config] Messages: " << num_messages / 1000000 << "M"
               << " | Book Threads: " << num_threads
-              << " | Symbols: " << NUM_TICKERS << "\n";
+              << " | Symbols: " << OrderFlowGenerator::Config{}.num_symbols << "\n";
     std::cout << "[Platform] " <<
 #if defined(__aarch64__)
         "ARM64 NEON"
@@ -53,47 +34,29 @@ int main(int argc, char* argv[]) {
 #endif
         << " | HW Threads: " << std::thread::hardware_concurrency() << "\n\n";
 
-    // --- Stage 0: Generate realistic market data ---
+    // --- Stage 0: Generate valid order flow + its wire-format Add Orders ---
     std::cout << "[Stage 0] Generating " << num_messages / 1000000 << "M order messages...\n";
+    OrderFlowGenerator flow(OrderFlowGenerator::Config{});
+    std::vector<DecodedOrder> orders = flow.generate(num_messages);
+
     std::vector<ItchAddOrder> raw_messages(num_messages);
     std::vector<DecodedOrder> decoded(num_messages);
-
-    std::mt19937 gen(42);
-    std::uniform_int_distribution<size_t> ticker_dist(0, NUM_TICKERS - 1);
-    std::uniform_int_distribution<uint32_t> price_dist(100000, 500000);
-    std::uniform_int_distribution<uint32_t> shares_dist(1, 1000);
-    std::uniform_int_distribution<int> side_dist(0, 1);
-    std::uniform_int_distribution<int> type_dist(0, 9);
-
-    uint64_t next_ref = 1;
     for (size_t i = 0; i < num_messages; i++) {
-        size_t tidx = ticker_dist(gen);
+        raw_messages[i] = {};
         raw_messages[i].message_type = 'A';
-        raw_messages[i].order_ref_num = next_ref++;
-        raw_messages[i].buy_sell_indicator = side_dist(gen) ? 'B' : 'S';
-        raw_messages[i].shares = __builtin_bswap32(shares_dist(gen));
-        std::memcpy(raw_messages[i].stock, TICKERS[tidx], 8);
-        raw_messages[i].price = __builtin_bswap32(price_dist(gen));
+        raw_messages[i].order_ref_num = __builtin_bswap64(orders[i].order_ref);  // big-endian on the wire
+        raw_messages[i].buy_sell_indicator = orders[i].side;
+        raw_messages[i].shares = __builtin_bswap32(orders[i].shares);
+        std::memcpy(raw_messages[i].stock, &orders[i].ticker_key, 8);
+        raw_messages[i].price = __builtin_bswap32(orders[i].price);
     }
 
-    // --- Stage 1: SIMD Decode ---
+    // --- Stage 1: SIMD Decode (throughput demo on the Add-order encoding) ---
     std::cout << "[Stage 1] SIMD Decoding " << num_messages / 1000000 << "M messages...\n";
     auto decode_start = std::chrono::high_resolution_clock::now();
 
     size_t num_decoded = SimdDecoder::decode_add_orders_simd(
         raw_messages.data(), num_messages, decoded.data());
-
-    // Assign realistic message types for book variety
-    for (size_t i = 0; i < num_decoded; i++) {
-        int roll = type_dist(gen);
-        if (roll <= 5) decoded[i].type = DecodedOrder::Type::Add;
-        else if (roll <= 7) decoded[i].type = DecodedOrder::Type::Execute;
-        else if (roll == 8) decoded[i].type = DecodedOrder::Type::Delete;
-        else {
-            decoded[i].type = DecodedOrder::Type::Replace;
-            decoded[i].new_order_ref = next_ref++;
-        }
-    }
 
     auto decode_end = std::chrono::high_resolution_clock::now();
     double decode_ms = std::chrono::duration<double, std::milli>(decode_end - decode_start).count();
@@ -110,11 +73,11 @@ int main(int argc, char* argv[]) {
     Pipeline::Config cfg;
     cfg.num_book_threads = num_threads;
     cfg.measure_latency = true;
-    auto symbols = unique_tickers(decoded.data(), num_decoded);
+    auto symbols = flow.symbol_keys();
     cfg.symbols = &symbols;
 
     Pipeline pipeline(cfg);
-    auto results = pipeline.run(decoded.data(), num_decoded);
+    auto results = pipeline.run(orders.data(), orders.size());
 
     // --- Results ---
     std::cout << "┌──────────────────────────────────────────────────┐\n";

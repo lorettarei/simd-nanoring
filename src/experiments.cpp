@@ -20,85 +20,38 @@
 #include "pipeline.h"
 #include "routed_pipeline.h"
 #include "bench_harness.h"
+#include "order_flow_generator.h"
 
 // ============================================================
 // DATA GENERATION
 // ============================================================
 
-static const char* TICKERS[] = {
-    "AAPL    ", "MSFT    ", "TSLA    ", "GOOG    ",
-    "AMZN    ", "NFLX    ", "META    ", "NVDA    ",
-    "AMD     ", "INTC    ", "JPM     ", "BAC     ",
-    "WMT     ", "DIS     ", "ORCL    ", "CRM     ",
-    "PYPL    ", "UBER    ", "SQ      ", "SNAP    ",
-    "BABA    ", "JD      ", "PDD     ", "NIO     ",
-    "PLTR    ", "COIN    ", "HOOD    ", "SOFI    ",
-    "RIVN    ", "LCID    ", "F       ", "GM      ",
-    "BA      ", "LMT     ", "RTX     ", "NOC     ",
-    "XOM     ", "CVX     ", "COP     ", "SLB     ",
-    "PFE     ", "JNJ     ", "UNH     ", "ABBV    ",
-    "MRK     ", "LLY     ", "TMO     ", "ABT     ",
-    "V       ", "MA      ", "AXP     ", "GS      ",
-    "MS      ", "C       ", "WFC     ", "USB     ",
-    "T       ", "VZ      ", "TMUS    ", "CMCSA   ",
-    "ROKU    ", "SPOT    ", "ZM      ", "DOCU    "
-};
-static constexpr size_t NUM_TICKERS = sizeof(TICKERS) / sizeof(TICKERS[0]);
-
 struct TestData {
-    std::vector<DecodedOrder> orders;
-    std::vector<ItchAddOrder> raw_add_orders;
+    std::vector<DecodedOrder> orders;          // valid order flow (see OrderFlowGenerator)
+    std::vector<ItchAddOrder> raw_add_orders;  // decode-benchmark input, one per order
 };
 
-TestData generate_test_data(size_t num_messages, unsigned seed = 42) {
+static OrderFlowGenerator::Config g_flow_cfg;  // defaults: 64 symbols, ITCH-like mix
+
+TestData generate_test_data(size_t num_messages, uint64_t seed = 42) {
     TestData data;
-    data.orders.resize(num_messages);
+    g_flow_cfg.seed = seed;
+    OrderFlowGenerator gen(g_flow_cfg);
+    data.orders = gen.generate(num_messages);
+
+    // Raw wire-format Add Orders for the decode benchmark (big-endian fields).
     data.raw_add_orders.resize(num_messages);
-
-    std::mt19937 gen(seed);
-    std::uniform_int_distribution<size_t> ticker_dist(0, NUM_TICKERS - 1);
-    std::uniform_int_distribution<uint32_t> price_dist(100000, 500000);  // $10.00 - $50.00
-    std::uniform_int_distribution<uint32_t> shares_dist(1, 1000);
-    std::uniform_int_distribution<int> side_dist(0, 1);
-    std::uniform_int_distribution<int> type_dist(0, 9);
-
-    uint64_t next_order_ref = 1;
-
     for (size_t i = 0; i < num_messages; i++) {
-        size_t ticker_idx = ticker_dist(gen);
-        uint64_t ticker_key = 0;
-        std::memcpy(&ticker_key, TICKERS[ticker_idx], 8);
-
-        int type_roll = type_dist(gen);
-
-        DecodedOrder& order = data.orders[i];
-        order.ticker_key = ticker_key;
-        order.price = price_dist(gen);
-        order.shares = shares_dist(gen);
-        order.side = side_dist(gen) ? 'B' : 'S';
-        order.order_ref = next_order_ref++;
-
-        if (type_roll <= 5) {
-            order.type = DecodedOrder::Type::Add;
-        } else if (type_roll <= 7) {
-            order.type = DecodedOrder::Type::Execute;
-        } else if (type_roll == 8) {
-            order.type = DecodedOrder::Type::Delete;
-        } else {
-            order.type = DecodedOrder::Type::Replace;
-            order.new_order_ref = next_order_ref++;
-        }
-
-        // Also generate raw ItchAddOrder for SIMD decode benchmarks
+        const DecodedOrder& o = data.orders[i];
         ItchAddOrder& raw = data.raw_add_orders[i];
+        raw = {};
         raw.message_type = 'A';
-        raw.order_ref_num = order.order_ref;
-        raw.buy_sell_indicator = order.side;
-        raw.shares = __builtin_bswap32(order.shares);
-        std::memcpy(raw.stock, TICKERS[ticker_idx], 8);
-        raw.price = __builtin_bswap32(order.price);
+        raw.order_ref_num = __builtin_bswap64(o.order_ref);
+        raw.buy_sell_indicator = o.side;
+        raw.shares = __builtin_bswap32(o.shares);
+        std::memcpy(raw.stock, &o.ticker_key, 8);
+        raw.price = __builtin_bswap32(o.price);
     }
-
     return data;
 }
 
@@ -208,7 +161,9 @@ void experiment_simd_decode(const TestData& data) {
             uint32_t s;
             std::memcpy(&s, &data.raw_add_orders[i].shares, 4);
             output[i].shares = __builtin_bswap32(s);
-            std::memcpy(&output[i].order_ref, &data.raw_add_orders[i].order_ref_num, 8);
+            uint64_t r;
+            std::memcpy(&r, &data.raw_add_orders[i].order_ref_num, 8);
+            output[i].order_ref = __builtin_bswap64(r);
         }
         auto end = BenchClock::now();
         g_sink = output[n - 1].price;
@@ -226,10 +181,9 @@ void experiment_simd_decode(const TestData& data) {
     record(dec, "SIMD vectorized (4-wide batch)", n, simd, scalar.median,
            "decoded=" + std::to_string(decoded));
 
-    // Downstream filter: "find all AAPL orders with price > $30.00".
-    uint64_t target_ticker = 0;
-    std::memcpy(&target_ticker, "AAPL    ", 8);
-    const uint32_t price_threshold = 300000;
+    // Downstream filter: "find all orders for one symbol with price > $250".
+    const uint64_t target_ticker = OrderFlowGenerator::make_ticker_key(0);
+    const uint32_t price_threshold = 250 * 10000;
     auto& lay = section("layout", "Data Layout: AoS vs SoA (downstream filter)",
                         "time ratio vs. AoS scan");
 
@@ -482,9 +436,7 @@ void experiment_book_throughput(const TestData& data) {
     for (int num_shards : {2, 4, 8}) {
         std::vector<std::vector<DecodedOrder>> partitions(num_shards);
         for (size_t i = 0; i < n; i++) {
-            uint64_t h = data.orders[i].ticker_key * 0x9E3779B97F4A7C15ULL;
-            h ^= (h >> 33);
-            partitions[h % num_shards].push_back(data.orders[i]);
+            partitions[shard_for(data.orders[i].ticker_key, num_shards)].push_back(data.orders[i]);
         }
         std::vector<std::vector<uint64_t>> part_symbols(num_shards);
         for (int sh = 0; sh < num_shards; sh++)
@@ -664,7 +616,10 @@ bool write_results_markdown() {
     f << "**Platform:** " << platform_string() << "  \n";
     f << "**Compiler:** " << compiler_string() << ", `-O3 -march=native`  \n";
     f << "**Workload:** " << commas(static_cast<double>(g_opt.messages))
-      << " synthetic messages, 64 symbols (60% Add / 20% Execute / 10% Delete / 10% Replace)  \n";
+      << " synthetic messages from `OrderFlowGenerator` (valid flow: every Execute / Delete / Replace "
+         "hits a live order), " << g_flow_cfg.num_symbols << " symbols, " << g_flow_cfg.pct_add << "% Add / "
+      << g_flow_cfg.pct_execute << "% Execute / " << g_flow_cfg.pct_delete << "% Delete / "
+      << g_flow_cfg.pct_replace << "% Replace  \n";
     f << "**Method:** each configuration runs once as a discarded warm-up, then "
       << g_opt.runs << " timed runs. Throughput is computed from the **median** time. "
       << "CV = stddev / mean.  \n";

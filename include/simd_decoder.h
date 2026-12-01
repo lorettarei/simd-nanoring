@@ -140,7 +140,7 @@ public:
                 output[out_idx].price = price_arr[j];
                 output[out_idx].shares = shares_arr[j];
                 output[out_idx].ticker_key = ticker_arr[j];
-                std::memcpy(&output[out_idx].order_ref, &msgs[i+j].order_ref_num, 8);
+                output[out_idx].order_ref = load_u64_be(&msgs[i+j].order_ref_num);
                 output[out_idx].new_order_ref = 0;
                 out_idx++;
             }
@@ -191,7 +191,7 @@ public:
                 output[out_idx].price = price_arr[j];
                 output[out_idx].shares = shares_arr[j];
                 output[out_idx].ticker_key = ticker_arr[j];
-                std::memcpy(&output[out_idx].order_ref, &msgs[i+j].order_ref_num, 8);
+                output[out_idx].order_ref = load_u64_be(&msgs[i+j].order_ref_num);
                 output[out_idx].new_order_ref = 0;
                 out_idx++;
             }
@@ -202,7 +202,7 @@ public:
             output[out_idx].type = DecodedOrder::Type::Add;
             output[out_idx].side = msgs[i].buy_sell_indicator;
             output[out_idx].ticker_key = load_ticker(msgs[i].stock);
-            output[out_idx].order_ref = load_u64_unaligned(&msgs[i].order_ref_num);
+            output[out_idx].order_ref = load_u64_be(&msgs[i].order_ref_num);
             output[out_idx].price = swap32(load_u32_be(&msgs[i].price));
             output[out_idx].shares = swap32(load_u32_be(&msgs[i].shares));
             output[out_idx].new_order_ref = 0;
@@ -276,10 +276,15 @@ private:
         return __builtin_bswap32(val);
     }
 
+    // ITCH integers are big-endian on the wire.
+    static inline uint64_t load_u64_be(const void* ptr) {
+        return __builtin_bswap64(load_u64_unaligned(ptr));
+    }
+
     static inline void decode_add_order(const uint8_t* raw, DecodedOrder& out) {
         const auto* msg = reinterpret_cast<const ItchAddOrder*>(raw);
         out.type = DecodedOrder::Type::Add;
-        out.order_ref = load_u64_unaligned(&msg->order_ref_num);
+        out.order_ref = load_u64_be(&msg->order_ref_num);
         out.ticker_key = load_ticker(msg->stock);
         out.price = swap32(load_u32_be(&msg->price));
         out.shares = swap32(load_u32_be(&msg->shares));
@@ -290,7 +295,7 @@ private:
     static inline void decode_execute(const uint8_t* raw, DecodedOrder& out) {
         const auto* msg = reinterpret_cast<const ItchOrderExecuted*>(raw);
         out.type = DecodedOrder::Type::Execute;
-        out.order_ref = load_u64_unaligned(&msg->order_ref_num);
+        out.order_ref = load_u64_be(&msg->order_ref_num);
         out.shares = swap32(load_u32_be(&msg->executed_shares));
         out.ticker_key = 0;
         out.price = 0;
@@ -301,7 +306,7 @@ private:
     static inline void decode_delete(const uint8_t* raw, DecodedOrder& out) {
         const auto* msg = reinterpret_cast<const ItchOrderDelete*>(raw);
         out.type = DecodedOrder::Type::Delete;
-        out.order_ref = load_u64_unaligned(&msg->order_ref_num);
+        out.order_ref = load_u64_be(&msg->order_ref_num);
         out.ticker_key = 0;
         out.price = 0;
         out.shares = 0;
@@ -312,8 +317,8 @@ private:
     static inline void decode_replace(const uint8_t* raw, DecodedOrder& out) {
         const auto* msg = reinterpret_cast<const ItchOrderReplace*>(raw);
         out.type = DecodedOrder::Type::Replace;
-        out.order_ref = load_u64_unaligned(&msg->original_order_ref);
-        out.new_order_ref = load_u64_unaligned(&msg->new_order_ref);
+        out.order_ref = load_u64_be(&msg->original_order_ref);
+        out.new_order_ref = load_u64_be(&msg->new_order_ref);
         out.price = swap32(load_u32_be(&msg->price));
         out.shares = swap32(load_u32_be(&msg->shares));
         out.ticker_key = 0;

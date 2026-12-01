@@ -64,6 +64,21 @@ struct LatencyTracker {
     }
 };
 
+// Which shard owns a symbol. Every component that partitions by symbol must
+// use this one function so that routing and ownership always agree.
+// Full 64-bit avalanche (murmur3 fmix64): ticker keys often differ only in a
+// few high bytes ("GOOG    " vs "GOOGL   "), so a weak mix would pile many
+// symbols onto one shard.
+inline size_t shard_for(uint64_t ticker_key, size_t num_shards) {
+    uint64_t h = ticker_key;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return static_cast<size_t>(h % num_shards);
+}
+
 // Distinct ticker keys in an order stream — the "symbol universe". Real ITCH
 // feeds announce this via Stock Directory ('R') messages before the open.
 inline std::vector<uint64_t> unique_tickers(const DecodedOrder* orders, size_t n) {
@@ -89,6 +104,7 @@ public:
         // If set, books for these symbols are created (and their order maps
         // allocated) before the clock starts.
         const std::vector<uint64_t>* symbols = nullptr;
+        bool keep_books = false;  // move final books into Results (tests)
     };
 
     struct Results {
@@ -102,6 +118,7 @@ public:
         // Per-thread stats
         std::vector<size_t> thread_message_counts;
         std::vector<double> thread_throughputs;
+        std::vector<ShardedBookManager> books;  // filled only if keep_books
     };
 
     Pipeline(const Config& cfg) : config_(cfg) {}
@@ -127,9 +144,7 @@ public:
 
         // Assign symbol shards: symbol hash % num_threads
         auto get_shard = [this](uint64_t ticker_key) -> size_t {
-            uint64_t h = ticker_key * 0x9E3779B97F4A7C15ULL;
-            h ^= (h >> 33);
-            return h % config_.num_book_threads;
+            return shard_for(ticker_key, config_.num_book_threads);
         };
 
         if (config_.symbols)
@@ -230,6 +245,7 @@ public:
                                             (results.total_time_ms / 1000.0);
         }
 
+        if (config_.keep_books) results.books = std::move(shard_managers);
         return results;
     }
 

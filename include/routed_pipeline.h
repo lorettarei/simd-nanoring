@@ -21,6 +21,7 @@ public:
         size_t num_book_threads = 4;
         bool measure_latency = true;
         const std::vector<uint64_t>* symbols = nullptr;  // see Pipeline::Config
+        bool keep_books = false;  // move final books into Results (tests)
     };
 
     struct Results {
@@ -32,6 +33,7 @@ public:
 
         std::vector<size_t> thread_message_counts;
         std::vector<double> thread_throughputs;
+        std::vector<ShardedBookManager> books;  // filled only if keep_books
     };
 
     RoutedPipeline(const Config& cfg) : config_(cfg) {}
@@ -58,9 +60,7 @@ public:
         }
 
         auto get_shard = [this](uint64_t ticker_key) -> size_t {
-            uint64_t h = ticker_key * 0x9E3779B97F4A7C15ULL;
-            h ^= (h >> 33);
-            return h % config_.num_book_threads;
+            return shard_for(ticker_key, config_.num_book_threads);
         };
 
         if (config_.symbols)
@@ -163,6 +163,7 @@ public:
                                             (results.total_time_ms / 1000.0);
         }
 
+        if (config_.keep_books) results.books = std::move(shard_managers);
         return results;
     }
 

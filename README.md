@@ -7,6 +7,26 @@ The system processes NASDAQ ITCH 5.0-format messages through a multi-stage pipel
 
 ---
 
+## Correctness
+
+The fast book is checked against a deliberately simple reference implementation ([tests/reference_book.h](tests/reference_book.h): `std::map` levels + `std::unordered_map` orders):
+
+- **Differential fuzzing** ([tests/fuzz_book.cpp](tests/fuzz_book.cpp)): seeded, valid order flow from [include/order_flow_generator.h](include/order_flow_generator.h) — partial and full fills, many orders per price, Replace at the same or a new price, books more than 1,000 levels deep. BBO is compared after every message, every price level every 10,000 messages. **100M messages, zero differences.**
+- **Unit tests** ([tests/test_units.cpp](tests/test_units.cpp)): flat hash map (collisions, delete-then-reinsert, growth, churn), book edge cases, decoder vs. a byte-exact ITCH 5.0 encoding.
+- **Concurrency tests** ([tests/test_concurrency.cpp](tests/test_concurrency.cpp)): journal wrap-around and backpressure with no loss or duplication, SPSC ordering, shard balance, and N-thread pipelines (broadcast and routed) producing exactly the single-threaded books.
+- **Sanitizers in CI:** ASan + UBSan (Linux GCC, macOS Clang) and TSan (Linux Clang).
+
+Writing these tests found 6 real bugs, including silently dropped price levels, wrong order counts after partial fills, a hash map that degraded ~1000x under churn, and a shard hash that put every symbol on one thread. See [docs/BUG_LOG.md](docs/BUG_LOG.md).
+
+```bash
+ctest --test-dir build --output-on-failure                 # all tests (2M-message fuzz)
+./build/fuzz_book --messages 100000000 --seed 2026         # full differential run
+cmake -S . -B build-asan -DNANORING_SANITIZE=address,undefined && cmake --build build-asan && ctest --test-dir build-asan
+cmake -S . -B build-tsan -DNANORING_SANITIZE=thread && cmake --build build-tsan && ctest --test-dir build-tsan
+```
+
+---
+
 ## Architecture
 
 ```
@@ -87,14 +107,14 @@ shard_id = hash(ticker_key) % num_threads
 <!-- BENCH:env:BEGIN -->
 **Platform:** Apple M3 Pro (6P + 6E), ARM64 NEON, macOS  
 **Compiler:** Clang 21.0, `-O3 -march=native`  
-**Workload:** 20,000,000 synthetic messages, 64 symbols (60% Add / 20% Execute / 10% Delete / 10% Replace)  
+**Workload:** 20,000,000 synthetic messages from `OrderFlowGenerator` (valid flow: every Execute / Delete / Replace hits a live order), 64 symbols, 45% Add / 10% Execute / 35% Delete / 10% Replace  
 **Method:** each configuration runs once as a discarded warm-up, then 10 timed runs. Throughput is computed from the **median** time. CV = stddev / mean.  
 **Caveat:** macOS cannot pin threads to cores, and this CPU mixes performance and efficiency cores, so multi-threaded rows may include threads scheduled on E-cores.
 <!-- BENCH:env:END -->
 
 ### Measurement caveats
 
-- **Synthetic workload.** Messages are generated, not real NASDAQ data. Every message gets a fresh order reference, so Execute / Delete / Replace never hit a live order — about 40% of messages exercise only the lookup-miss path. Real TotalView-ITCH data is planned.
+- **Synthetic workload.** Messages come from `OrderFlowGenerator`, not real NASDAQ data. The flow is *valid* (every Execute / Delete / Replace refers to a live order), but symbol activity is uniform, whereas real feeds are heavily skewed toward a few symbols. Real TotalView-ITCH data is planned. *(Before the correctness work, the generator produced Execute / Delete / Replace for orders that never existed, so ~40% of messages were no-op lookups and book throughput looked about 2x higher than it is.)*
 - **Timer resolution.** On Apple Silicon, `std::chrono::steady_clock` advances in ticks of the 24 MHz system counter (**41.67 ns**). The latency table's P50 / P90 land on 1–2 ticks (42 / 83 ns) — that is quantization, not a measured sub-100 ns latency. Tick-accurate numbers need `rdtsc` (x86) or `cntvct_el0` (ARM) and are planned.
 - **Heterogeneous cores, no pinning.** The M3 Pro has 6 performance + 6 efficiency cores, and macOS does not allow pinning threads to cores (`pin_to_core()` is a no-op there). With 8 book threads plus the producer, at least some threads run on E-cores, so the 8-thread rows are not a clean scaling measurement. Homogeneous, pinned numbers require Linux.
 - **Run-to-run variation.** Each row is the median of 10 timed runs after a discarded warm-up; *CV* is the coefficient of variation across those runs. Even so, **medians of multi-threaded rows move by up to ~40% between whole-suite runs on this laptop** (background processes, E-core scheduling, spinning consumers on a shared machine). Single-threaded compute rows are typically within ~5%. Treat multi-threaded numbers as indicative until they are re-measured on an isolated Linux box.
@@ -104,8 +124,8 @@ shard_id = hash(ticker_key) % num_threads
 <!-- BENCH:decode:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| Scalar (sequential field extraction) | 26.42 | 26.19 | 10.7% | 756.87 | 1.00x |  |
-| SIMD vectorized (4-wide batch) | 28.04 | 27.66 | 1.8% | 713.15 | 0.94x | decoded=20000000 |
+| Scalar (sequential field extraction) | 26.14 | 25.61 | 2.8% | 765.14 | 1.00x |  |
+| SIMD vectorized (4-wide batch) | 28.05 | 27.05 | 2.9% | 712.93 | 0.93x | decoded=20000000 |
 
 *vs baseline: time ratio vs. scalar decode.*
 <!-- BENCH:decode:END -->
@@ -114,14 +134,14 @@ shard_id = hash(ticker_key) % num_threads
 
 ### Data Layout: AoS vs SoA (downstream filter)
 
-Task: "find all AAPL orders with price > $30.00" — a realistic strategy/risk filter on the decoded orders.
+Task: "find all orders for one symbol with price > $250.00" — a realistic strategy/risk filter on the decoded orders.
 
 <!-- BENCH:layout:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| AoS scan (stride-48 per field) | 12.24 | 12.03 | 1.7% | 1,634 | 1.00x | matches=156051 |
-| SoA scalar scan (contiguous fields) | 7.40 | 7.19 | 1.6% | 2,703 | 1.65x | matches=156051 |
-| SoA SIMD scan (vectorized compare) | 4.32 | 4.28 | 0.8% | 4,624 | 2.83x | matches=156051 |
+| AoS scan (stride-48 per field) | 13.91 | 13.26 | 3.3% | 1,438 | 1.00x | matches=312400 |
+| SoA scalar scan (contiguous fields) | 7.76 | 7.42 | 2.6% | 2,577 | 1.79x | matches=312400 |
+| SoA SIMD scan (vectorized compare) | 4.31 | 4.26 | 0.9% | 4,639 | 3.23x | matches=312400 |
 
 *vs baseline: time ratio vs. AoS scan.*
 <!-- BENCH:layout:END -->
@@ -135,14 +155,14 @@ Task: "find all AAPL orders with price > $30.00" — a realistic strategy/risk f
 <!-- BENCH:journal:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| Naive (1 consumers) | 249.56 | 246.21 | 0.9% | 80.14 | — |  |
-| Naive (2 consumers) | 304.17 | 285.86 | 2.7% | 65.75 | — |  |
-| Naive (4 consumers) | 448.97 | 440.30 | 3.3% | 44.55 | — |  |
-| Naive (8 consumers) | 1599.05 | 1522.88 | 2.3% | 12.51 | — |  |
-| Batched-64 + cached (1 consumers) | 33.22 | 33.03 | 0.5% | 602.08 | 7.51x |  |
-| Batched-64 + cached (2 consumers) | 34.33 | 34.21 | 0.4% | 582.62 | 8.86x |  |
-| Batched-64 + cached (4 consumers) | 35.62 | 35.30 | 0.9% | 561.52 | 12.61x |  |
-| Batched-64 + cached (8 consumers) | 104.38 | 97.46 | 4.6% | 191.61 | 15.32x |  |
+| Naive (1 consumers) | 223.01 | 175.52 | 8.6% | 89.68 | — |  |
+| Naive (2 consumers) | 294.97 | 285.58 | 1.5% | 67.80 | — |  |
+| Naive (4 consumers) | 459.18 | 447.33 | 10.8% | 43.56 | — |  |
+| Naive (8 consumers) | 1658.58 | 1343.28 | 7.2% | 12.06 | — |  |
+| Batched-64 + cached (1 consumers) | 34.15 | 34.10 | 0.4% | 585.58 | 6.53x |  |
+| Batched-64 + cached (2 consumers) | 34.98 | 34.91 | 2.0% | 571.82 | 8.43x |  |
+| Batched-64 + cached (4 consumers) | 74.98 | 63.70 | 10.5% | 266.75 | 6.12x |  |
+| Batched-64 + cached (8 consumers) | 93.16 | 88.77 | 2.9% | 214.68 | 17.80x |  |
 
 *vs baseline: time ratio vs. naive publish with the same consumer count.*
 <!-- BENCH:journal:END -->
@@ -154,10 +174,10 @@ Batching reduces MESI invalidation fan-out: one atomic store per 64 messages ins
 <!-- BENCH:pipeline:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| 1 book thread(s) | 802.29 | 774.04 | 2.5% | 24.93 | 1.00x | efficiency=100% per_thread=[20000000] |
-| 2 book thread(s) | 557.81 | 556.90 | 0.5% | 35.85 | 1.44x | efficiency=72% per_thread=[8436116,11563884] |
-| 4 book thread(s) | 351.73 | 347.48 | 1.1% | 56.86 | 2.28x | efficiency=57% per_thread=[4374372,5626265,4061744,5937619] |
-| 8 book thread(s) | 516.05 | 496.61 | 3.5% | 38.76 | 1.55x | efficiency=19% per_thread=[2812279,3750596,2813958,2499022,1562093,1875669,1247786,3438597] |
+| 1 book thread(s) | 1527.84 | 1433.96 | 4.6% | 13.09 | 1.00x | efficiency=100% per_thread=[20000000] |
+| 2 book thread(s) | 1009.52 | 937.68 | 9.6% | 19.81 | 1.51x | efficiency=76% per_thread=[9377349,10622651] |
+| 4 book thread(s) | 826.26 | 735.43 | 11.0% | 24.21 | 1.85x | efficiency=46% per_thread=[3127042,7186812,6250307,3435839] |
+| 8 book thread(s) | 699.55 | 659.65 | 6.5% | 28.59 | 2.18x | efficiency=27% per_thread=[1252259,3435768,3123114,2186464,1874783,3751044,3127193,1249375] |
 
 *vs baseline: speedup vs. 1 book thread; efficiency = speedup / threads.*
 <!-- BENCH:pipeline:END -->
@@ -167,11 +187,11 @@ Batching reduces MESI invalidation fan-out: one atomic store per 64 messages ins
 <!-- BENCH:book:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| Single book (all symbols, sequential) | 1567.82 | 1553.48 | 0.8% | 12.76 | 1.00x | adds=11999882 execs=3999414 |
-| Sharded manager (sequential) | 747.97 | 741.96 | 0.6% | 26.74 | 2.10x | symbols=64 |
-| Parallel sharded (2 threads) | 438.25 | 437.95 | 0.5% | 45.64 | 3.58x | total_processed=20000000 |
-| Parallel sharded (4 threads) | 238.97 | 235.92 | 1.2% | 83.69 | 6.56x | total_processed=20000000 |
-| Parallel sharded (8 threads) | 174.78 | 166.57 | 2.8% | 114.43 | 8.97x | total_processed=20000000 |
+| Single book (all symbols, sequential) | 2011.60 | 1796.65 | 7.6% | 9.94 | 1.00x | adds=8997796 execs=2000666 |
+| Sharded manager (sequential) | 1379.55 | 1316.22 | 5.1% | 14.50 | 1.46x | symbols=64 |
+| Parallel sharded (2 threads) | 733.43 | 696.23 | 9.9% | 27.27 | 2.74x | total_processed=20000000 |
+| Parallel sharded (4 threads) | 542.72 | 510.15 | 13.0% | 36.85 | 3.71x | total_processed=20000000 |
+| Parallel sharded (8 threads) | 333.60 | 308.87 | 7.8% | 59.95 | 6.03x | total_processed=20000000 |
 
 *vs baseline: time ratio vs. single book.*
 <!-- BENCH:book:END -->
@@ -183,11 +203,11 @@ Timestamp at `publish()`, timestamp at `get_payload()`, per message. Read the ca
 <!-- BENCH:latency:BEGIN -->
 | Percentile | Median of runs (ns) | Min (ns) | Max (ns) |
 | :--- | ---: | ---: | ---: |
-| P50 | 83 | 83 | 83 |
-| P90 | 438 | 84 | 458 |
-| P99 | 604 | 500 | 4,792 |
-| P99.9 | 5,062 | 3,083 | 12,333 |
-| Max | 13,208 | 6,750 | 21,958 |
+| P50 | 83 | 83 | 417 |
+| P90 | 500 | 84 | 108,459 |
+| P99 | 7,958 | 6,541 | 743,333 |
+| P99.9 | 13,125 | 11,375 | 911,916 |
+| Max | 16,438 | 13,584 | 1,700,666 |
 
 *2,000,000 samples per run, 10 runs, 1 consumer, unbatched publish. Observed clock resolution: **41.00 ns**. Any value within ~2 ticks of the resolution is timer quantization, not a real measurement; sub-tick latency needs `rdtsc`/`cntvct` (planned).*
 <!-- BENCH:latency:END -->
@@ -213,19 +233,19 @@ We benchmarked an alternative design: per-shard SPSC queues where the producer r
 <!-- BENCH:routed:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| Routed (1 threads) | 962.87 | 944.41 | 1.4% | 20.77 | 0.83x | per_thread=[20000000] |
-| Routed (2 threads) | 535.19 | 506.81 | 2.9% | 37.37 | 1.04x | per_thread=[8436116,11563884] |
-| Routed (4 threads) | 275.42 | 264.69 | 3.5% | 72.62 | 1.28x | per_thread=[4374372,5626265,4061744,5937619] |
-| Routed (8 threads) | 556.11 | 492.95 | 4.1% | 35.96 | 0.93x | per_thread=[2812279,3750596,2813958,2499022,1562093,1875669,1247786,3438597] |
+| Routed (1 threads) | 1617.67 | 1583.03 | 3.6% | 12.36 | 0.94x | per_thread=[20000000] |
+| Routed (2 threads) | 979.42 | 889.79 | 6.3% | 20.42 | 1.03x | per_thread=[9377349,10622651] |
+| Routed (4 threads) | 698.02 | 620.95 | 10.6% | 28.65 | 1.18x | per_thread=[3127042,7186812,6250307,3435839] |
+| Routed (8 threads) | 475.28 | 441.07 | 7.8% | 42.08 | 1.47x | per_thread=[1252259,3435768,3123114,2186464,1874783,3751044,3127193,1249375] |
 
 *vs baseline: time ratio vs. broadcast pipeline with the same thread count (<1 = routed is slower).*
 <!-- BENCH:routed:END -->
 
-**Result: it depends on thread count — and an earlier conclusion did not survive repeated measurement.** ("vs baseline" < 1.00x means routed is slower than broadcast at the same thread count.)
+**Result: routed is competitive, and an earlier conclusion did not survive measurement.** ("vs baseline" < 1.00x means routed is slower than broadcast at the same thread count.) An earlier single-run measurement had concluded "broadcast wins at every thread count". With repeated runs, that holds only at 1 thread:
 
 - **1 thread: broadcast wins.** Routing adds producer work — one hash, one batch-copy, one atomic push per shard — with nothing to gain from it.
-- **4 threads: routed won in all four 10-run suites** we ran (1.3x, 1.3x, 1.7x, 1.3x). An earlier single-run measurement had concluded "broadcast wins at every thread count"; that was wrong. With 4 consumers, each broadcast consumer still streams through 100% of the journal to keep 25% of it, and that cost outweighs the producer's extra routing work.
-- **8 threads: inconclusive on this machine.** Both designs degrade, and the run-to-run spread is larger than the gap between them (heterogeneous cores, no pinning).
+- **More threads: routed tends to win, and the gap grows with thread count.** Each broadcast consumer streams through 100% of the journal to keep 1/N of it, and that cost grows with N, while routing cost stays flat.
+- The size of the gap is not stable on this machine (heterogeneous cores, no pinning), so read the exact ratios as indicative.
 
 Both designs are limited by the single producer. In production, the routing is pushed below the CPU entirely: **NIC-level RSS / Flow Director** steers packets to per-core queues in hardware, before the decode loop begins.
 
@@ -233,8 +253,8 @@ Both designs are limited by the single producer. In production, the routing is p
 
 ## Key Design Decisions
 
-1. **Open-addressing over `std::unordered_map`**: Node-based maps scatter entries across the heap (3+ cache misses per lookup). Our flat map stores all entries contiguously — one hash, one probe, done.
-2. **Sorted price levels with binary search**: O(log n) lookup and O(n) shift on insert/remove. Since levels are sorted, BBO is always `levels[0]` — no linear scan needed.
+1. **Open-addressing over `std::unordered_map`**: Node-based maps scatter entries across the heap (3+ cache misses per lookup). Our flat map stores all entries contiguously, and uses backward-shift deletion instead of tombstones, so probe lengths do not grow under add/delete churn.
+2. **Sorted price levels with binary search**: O(log n) lookup and O(n) shift on insert/remove. Since levels are sorted, BBO is always `levels[0]` — no linear scan needed. Levels live in a growable vector (256 reserved): a fixed-size array silently dropped levels on deep books.
 3. **Branchless message dispatch**: Function pointer table indexed by message type byte replaces switch/case, so dispatch does not depend on predicting a random message type. *(Not yet verified with branch-miss counters.)*
 4. **Software prefetch on decode stream**: `__builtin_prefetch` of the next message while processing current. Variable-length ITCH messages defeat the hardware prefetcher's stride prediction.
 5. **Broadcast over SPMC ring**: Consumers never write to shared state → no CAS retry loops, no MESI invalidation storms.
@@ -315,6 +335,7 @@ include/
   pipeline.h            — Pipeline orchestrator (decode → journal → books)
   routed_pipeline.h     — Alternative design: per-shard SPSC routing
   spsc_queue.h          — Single-producer / single-consumer ring
+  order_flow_generator.h — Seeded generator of valid order flow (tests + benchmarks)
 src/
   main.cpp              — Pipeline demo with configurable threads
   experiments.cpp       — Benchmark suite (writes benchmarks.md)
@@ -323,4 +344,11 @@ tools/
   generator.cpp         — Binary mock data generator
   update_readme.py      — Copies benchmarks.md tables into README.md
   compare_bench.py      — Row-by-row median diff of two benchmark runs
+tests/
+  reference_book.h      — Slow, obviously-correct oracle book
+  fuzz_book.cpp         — Differential fuzzer: fast book vs reference
+  test_units.cpp        — Flat map, book edge cases, decoder
+  test_concurrency.cpp  — Journal, SPSC, shard balance, pipeline consistency
+docs/
+  BUG_LOG.md            — Bugs found by the test suite: cause, detection, fix
 ```
