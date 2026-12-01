@@ -4,6 +4,10 @@
 #include <cstddef>
 #include <cstring>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>  // _mm_pause
+#endif
+
 // Single-Producer Single-Consumer lock-free queue.
 // Each shard gets its own queue — producer routes messages by symbol hash,
 // consumer only reads messages that belong to it. Zero wasted cache loads.
