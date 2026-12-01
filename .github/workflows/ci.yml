@@ -17,12 +17,12 @@ jobs:
             os: ubuntu-24.04
             cxx: clang++
           - name: macos-arm64-clang
-            os: macos-14
+            os: macos-latest
             cxx: clang++
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}

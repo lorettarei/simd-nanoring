@@ -326,6 +326,7 @@ static double run_journal_once(const TestData& data, int num_consumers) {
             pin_to_core(c + 1);
             size_t local_seq = 0;
             size_t cached = 0;
+            uint64_t checksum = 0;  // forces a real load of every payload
             while (true) {
                 size_t pub;
                 if (Batched) {
@@ -343,12 +344,12 @@ static double run_journal_once(const TestData& data, int num_consumers) {
                     continue;
                 }
                 while (local_seq < pub) {
-                    volatile auto& payload = journal->template get_payload<DecodedOrder>(local_seq);
-                    (void)payload;
+                    checksum += journal->template get_payload<DecodedOrder>(local_seq).order_ref;
                     local_seq++;
                 }
             }
             reads[c] = local_seq;
+            g_sink = checksum;
         });
     }
 
@@ -530,6 +531,7 @@ static LatencyRun run_latency_once(const TestData& data, size_t n) {
     std::thread consumer([&]() {
         pin_to_core(1);
         size_t local_seq = 0;
+        uint64_t checksum = 0;
         while (true) {
             size_t pub = journal->get_published_index();
             if (local_seq >= pub) {
@@ -540,11 +542,11 @@ static LatencyRun run_latency_once(const TestData& data, size_t n) {
             }
             while (local_seq < pub) {
                 consume_times[local_seq] = BenchClock::now().time_since_epoch().count();
-                volatile auto& payload = journal->get_payload<DecodedOrder>(local_seq);
-                (void)payload;
+                checksum += journal->get_payload<DecodedOrder>(local_seq).order_ref;
                 local_seq++;
             }
         }
+        g_sink = checksum;
     });
 
     for (size_t i = 0; i < n; i++) {

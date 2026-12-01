@@ -104,8 +104,8 @@ shard_id = hash(ticker_key) % num_threads
 <!-- BENCH:decode:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| Scalar (sequential field extraction) | 26.14 | 25.43 | 1.6% | 765.14 | 1.00x |  |
-| SIMD vectorized (4-wide batch) | 27.31 | 26.83 | 1.5% | 732.42 | 0.96x | decoded=20000000 |
+| Scalar (sequential field extraction) | 26.42 | 26.19 | 10.7% | 756.87 | 1.00x |  |
+| SIMD vectorized (4-wide batch) | 28.04 | 27.66 | 1.8% | 713.15 | 0.94x | decoded=20000000 |
 
 *vs baseline: time ratio vs. scalar decode.*
 <!-- BENCH:decode:END -->
@@ -119,9 +119,9 @@ Task: "find all AAPL orders with price > $30.00" — a realistic strategy/risk f
 <!-- BENCH:layout:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| AoS scan (stride-48 per field) | 12.20 | 11.94 | 1.3% | 1,640 | 1.00x | matches=156051 |
-| SoA scalar scan (contiguous fields) | 7.08 | 6.88 | 3.4% | 2,823 | 1.72x | matches=156051 |
-| SoA SIMD scan (vectorized compare) | 4.13 | 4.10 | 41.2% | 4,844 | 2.95x | matches=156051 |
+| AoS scan (stride-48 per field) | 12.24 | 12.03 | 1.7% | 1,634 | 1.00x | matches=156051 |
+| SoA scalar scan (contiguous fields) | 7.40 | 7.19 | 1.6% | 2,703 | 1.65x | matches=156051 |
+| SoA SIMD scan (vectorized compare) | 4.32 | 4.28 | 0.8% | 4,624 | 2.83x | matches=156051 |
 
 *vs baseline: time ratio vs. AoS scan.*
 <!-- BENCH:layout:END -->
@@ -135,14 +135,14 @@ Task: "find all AAPL orders with price > $30.00" — a realistic strategy/risk f
 <!-- BENCH:journal:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| Naive (1 consumers) | 54.97 | 53.53 | 2.7% | 363.81 | — |  |
-| Naive (2 consumers) | 66.84 | 64.56 | 2.9% | 299.23 | — |  |
-| Naive (4 consumers) | 94.03 | 90.73 | 4.1% | 212.69 | — |  |
-| Naive (8 consumers) | 262.78 | 238.55 | 4.9% | 76.11 | — |  |
-| Batched-64 + cached (1 consumers) | 29.46 | 25.04 | 17.3% | 678.80 | 1.87x |  |
-| Batched-64 + cached (2 consumers) | 26.93 | 25.88 | 4.8% | 742.67 | 2.48x |  |
-| Batched-64 + cached (4 consumers) | 27.46 | 25.87 | 8.4% | 728.37 | 3.42x |  |
-| Batched-64 + cached (8 consumers) | 53.00 | 49.50 | 9.6% | 377.34 | 4.96x |  |
+| Naive (1 consumers) | 249.56 | 246.21 | 0.9% | 80.14 | — |  |
+| Naive (2 consumers) | 304.17 | 285.86 | 2.7% | 65.75 | — |  |
+| Naive (4 consumers) | 448.97 | 440.30 | 3.3% | 44.55 | — |  |
+| Naive (8 consumers) | 1599.05 | 1522.88 | 2.3% | 12.51 | — |  |
+| Batched-64 + cached (1 consumers) | 33.22 | 33.03 | 0.5% | 602.08 | 7.51x |  |
+| Batched-64 + cached (2 consumers) | 34.33 | 34.21 | 0.4% | 582.62 | 8.86x |  |
+| Batched-64 + cached (4 consumers) | 35.62 | 35.30 | 0.9% | 561.52 | 12.61x |  |
+| Batched-64 + cached (8 consumers) | 104.38 | 97.46 | 4.6% | 191.61 | 15.32x |  |
 
 *vs baseline: time ratio vs. naive publish with the same consumer count.*
 <!-- BENCH:journal:END -->
@@ -154,10 +154,10 @@ Batching reduces MESI invalidation fan-out: one atomic store per 64 messages ins
 <!-- BENCH:pipeline:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| 1 book thread(s) | 846.68 | 783.36 | 5.1% | 23.62 | 1.00x | efficiency=100% per_thread=[20000000] |
-| 2 book thread(s) | 597.94 | 568.57 | 7.9% | 33.45 | 1.42x | efficiency=71% per_thread=[8436116,11563884] |
-| 4 book thread(s) | 472.05 | 369.42 | 65.5% | 42.37 | 1.79x | efficiency=45% per_thread=[4374372,5626265,4061744,5937619] |
-| 8 book thread(s) | 741.04 | 657.55 | 45.3% | 26.99 | 1.14x | efficiency=14% per_thread=[2812279,3750596,2813958,2499022,1562093,1875669,1247786,3438597] |
+| 1 book thread(s) | 802.29 | 774.04 | 2.5% | 24.93 | 1.00x | efficiency=100% per_thread=[20000000] |
+| 2 book thread(s) | 557.81 | 556.90 | 0.5% | 35.85 | 1.44x | efficiency=72% per_thread=[8436116,11563884] |
+| 4 book thread(s) | 351.73 | 347.48 | 1.1% | 56.86 | 2.28x | efficiency=57% per_thread=[4374372,5626265,4061744,5937619] |
+| 8 book thread(s) | 516.05 | 496.61 | 3.5% | 38.76 | 1.55x | efficiency=19% per_thread=[2812279,3750596,2813958,2499022,1562093,1875669,1247786,3438597] |
 
 *vs baseline: speedup vs. 1 book thread; efficiency = speedup / threads.*
 <!-- BENCH:pipeline:END -->
@@ -167,11 +167,11 @@ Batching reduces MESI invalidation fan-out: one atomic store per 64 messages ins
 <!-- BENCH:book:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| Single book (all symbols, sequential) | 1660.80 | 1642.23 | 1.9% | 12.04 | 1.00x | adds=11999882 execs=3999414 |
-| Sharded manager (sequential) | 766.38 | 756.49 | 1.7% | 26.10 | 2.17x | symbols=64 |
-| Parallel sharded (2 threads) | 459.28 | 455.85 | 0.6% | 43.55 | 3.62x | total_processed=20000000 |
-| Parallel sharded (4 threads) | 249.44 | 244.71 | 1.8% | 80.18 | 6.66x | total_processed=20000000 |
-| Parallel sharded (8 threads) | 194.62 | 179.79 | 12.4% | 102.76 | 8.53x | total_processed=20000000 |
+| Single book (all symbols, sequential) | 1567.82 | 1553.48 | 0.8% | 12.76 | 1.00x | adds=11999882 execs=3999414 |
+| Sharded manager (sequential) | 747.97 | 741.96 | 0.6% | 26.74 | 2.10x | symbols=64 |
+| Parallel sharded (2 threads) | 438.25 | 437.95 | 0.5% | 45.64 | 3.58x | total_processed=20000000 |
+| Parallel sharded (4 threads) | 238.97 | 235.92 | 1.2% | 83.69 | 6.56x | total_processed=20000000 |
+| Parallel sharded (8 threads) | 174.78 | 166.57 | 2.8% | 114.43 | 8.97x | total_processed=20000000 |
 
 *vs baseline: time ratio vs. single book.*
 <!-- BENCH:book:END -->
@@ -183,11 +183,11 @@ Timestamp at `publish()`, timestamp at `get_payload()`, per message. Read the ca
 <!-- BENCH:latency:BEGIN -->
 | Percentile | Median of runs (ns) | Min (ns) | Max (ns) |
 | :--- | ---: | ---: | ---: |
-| P50 | 83 | 42 | 83 |
-| P90 | 84 | 84 | 4,250 |
-| P99 | 11,583 | 167 | 182,083 |
-| P99.9 | 31,875 | 4,166 | 203,542 |
-| Max | 41,375 | 9,833 | 221,750 |
+| P50 | 83 | 83 | 83 |
+| P90 | 438 | 84 | 458 |
+| P99 | 604 | 500 | 4,792 |
+| P99.9 | 5,062 | 3,083 | 12,333 |
+| Max | 13,208 | 6,750 | 21,958 |
 
 *2,000,000 samples per run, 10 runs, 1 consumer, unbatched publish. Observed clock resolution: **41.00 ns**. Any value within ~2 ticks of the resolution is timer quantization, not a real measurement; sub-tick latency needs `rdtsc`/`cntvct` (planned).*
 <!-- BENCH:latency:END -->
@@ -213,10 +213,10 @@ We benchmarked an alternative design: per-shard SPSC queues where the producer r
 <!-- BENCH:routed:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| Routed (1 threads) | 1004.73 | 954.49 | 6.4% | 19.91 | 0.84x | per_thread=[20000000] |
-| Routed (2 threads) | 519.84 | 515.93 | 1.1% | 38.47 | 1.15x | per_thread=[8436116,11563884] |
-| Routed (4 threads) | 276.74 | 273.38 | 2.9% | 72.27 | 1.71x | per_thread=[4374372,5626265,4061744,5937619] |
-| Routed (8 threads) | 434.03 | 371.97 | 7.9% | 46.08 | 1.71x | per_thread=[2812279,3750596,2813958,2499022,1562093,1875669,1247786,3438597] |
+| Routed (1 threads) | 962.87 | 944.41 | 1.4% | 20.77 | 0.83x | per_thread=[20000000] |
+| Routed (2 threads) | 535.19 | 506.81 | 2.9% | 37.37 | 1.04x | per_thread=[8436116,11563884] |
+| Routed (4 threads) | 275.42 | 264.69 | 3.5% | 72.62 | 1.28x | per_thread=[4374372,5626265,4061744,5937619] |
+| Routed (8 threads) | 556.11 | 492.95 | 4.1% | 35.96 | 0.93x | per_thread=[2812279,3750596,2813958,2499022,1562093,1875669,1247786,3438597] |
 
 *vs baseline: time ratio vs. broadcast pipeline with the same thread count (<1 = routed is slower).*
 <!-- BENCH:routed:END -->
@@ -224,7 +224,7 @@ We benchmarked an alternative design: per-shard SPSC queues where the producer r
 **Result: it depends on thread count — and an earlier conclusion did not survive repeated measurement.** ("vs baseline" < 1.00x means routed is slower than broadcast at the same thread count.)
 
 - **1 thread: broadcast wins.** Routing adds producer work — one hash, one batch-copy, one atomic push per shard — with nothing to gain from it.
-- **4 threads: routed won in all three 10-run suites** we ran (1.3x, 1.3x, 1.7x). An earlier single-run measurement had concluded "broadcast wins at every thread count"; that was wrong. With 4 consumers, each broadcast consumer still streams through 100% of the journal to keep 25% of it, and that cost outweighs the producer's extra routing work.
+- **4 threads: routed won in all four 10-run suites** we ran (1.3x, 1.3x, 1.7x, 1.3x). An earlier single-run measurement had concluded "broadcast wins at every thread count"; that was wrong. With 4 consumers, each broadcast consumer still streams through 100% of the journal to keep 25% of it, and that cost outweighs the producer's extra routing work.
 - **8 threads: inconclusive on this machine.** Both designs degrade, and the run-to-run spread is larger than the gap between them (heterogeneous cores, no pinning).
 
 Both designs are limited by the single producer. In production, the routing is pushed below the CPU entirely: **NIC-level RSS / Flow Director** steers packets to per-core queues in hardware, before the decode loop begins.
