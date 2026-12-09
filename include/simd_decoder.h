@@ -1,6 +1,5 @@
 #pragma once
 #include "itch_messages.h"
-#include <array>
 #include <cstddef>
 #include <cstring>
 
@@ -14,74 +13,11 @@
     #define SIMD_SCALAR 1
 #endif
 
-// ITCH 5.0 message sizes (payload only, excluding 2-byte length prefix)
-static constexpr size_t ITCH_ADD_ORDER_SIZE = 36;
-static constexpr size_t ITCH_ORDER_EXECUTED_SIZE = 31;
-static constexpr size_t ITCH_ORDER_DELETE_SIZE = 19;
-static constexpr size_t ITCH_ORDER_REPLACE_SIZE = 35;
-
+// Full message parsing lives in itch_codec.h. This class only holds the
+// SIMD batch decoder for Add Orders (an AoS -> AoS throughput experiment)
+// and the SIMD ticker filter.
 class SimdDecoder {
 public:
-    // Decode a batch of raw ITCH binary messages into DecodedOrder structs.
-    // Returns the number of messages successfully decoded.
-    // The input is a flat byte stream with 2-byte big-endian length prefixes.
-    // Function pointer table indexed by message type — eliminates branch
-    // misprediction from switch/case on random message mix.
-    using DecodeFn = void(*)(const uint8_t*, DecodedOrder&);
-
-    static inline DecodeFn get_handler(char msg_type) {
-        static const auto table = []() {
-            std::array<DecodeFn, 256> t{};
-            t['A'] = decode_add_order;
-            t['D'] = decode_delete;
-            t['E'] = decode_execute;
-            t['U'] = decode_replace;
-            return t;
-        }();
-        return table[static_cast<uint8_t>(msg_type)];
-    }
-
-    static inline size_t min_msg_size(char msg_type) {
-        static const auto table = []() {
-            std::array<size_t, 256> t{};
-            t['A'] = ITCH_ADD_ORDER_SIZE;
-            t['D'] = ITCH_ORDER_DELETE_SIZE;
-            t['E'] = ITCH_ORDER_EXECUTED_SIZE;
-            t['U'] = ITCH_ORDER_REPLACE_SIZE;
-            return t;
-        }();
-        return table[static_cast<uint8_t>(msg_type)];
-    }
-
-    static size_t decode_stream(const uint8_t* stream, size_t stream_len,
-                                DecodedOrder* output, size_t max_output) {
-        size_t offset = 0;
-        size_t count = 0;
-
-        while (offset + 3 <= stream_len && count < max_output) {
-            uint16_t msg_len = (static_cast<uint16_t>(stream[offset]) << 8) |
-                                static_cast<uint16_t>(stream[offset + 1]);
-            offset += 2;
-
-            if (offset + msg_len > stream_len) break;
-
-            // Prefetch next message's cache line while processing current one.
-            // Variable-length messages defeat the HW prefetcher's stride detection.
-            __builtin_prefetch(stream + offset + msg_len, 0, 1);
-
-            char msg_type = static_cast<char>(stream[offset]);
-            DecodeFn handler = get_handler(msg_type);
-
-            if (handler && msg_len >= min_msg_size(msg_type)) {
-                handler(stream + offset, output[count]);
-                count++;
-            }
-
-            offset += msg_len;
-        }
-        return count;
-    }
-
     // Batch-decode Add Orders using SIMD to extract ticker + price fields
     // Processes 4 messages at a time for vectorized field extraction.
     static size_t decode_add_orders_simd(const ItchAddOrder* msgs, size_t n,
@@ -142,6 +78,7 @@ public:
                 output[out_idx].ticker_key = ticker_arr[j];
                 output[out_idx].order_ref = load_u64_be(&msgs[i+j].order_ref_num);
                 output[out_idx].new_order_ref = 0;
+                output[out_idx].stock_locate = __builtin_bswap16(msgs[i+j].stock_locate);
                 out_idx++;
             }
         }
@@ -193,6 +130,7 @@ public:
                 output[out_idx].ticker_key = ticker_arr[j];
                 output[out_idx].order_ref = load_u64_be(&msgs[i+j].order_ref_num);
                 output[out_idx].new_order_ref = 0;
+                output[out_idx].stock_locate = __builtin_bswap16(msgs[i+j].stock_locate);
                 out_idx++;
             }
         }
@@ -206,6 +144,7 @@ public:
             output[out_idx].price = swap32(load_u32_be(&msgs[i].price));
             output[out_idx].shares = swap32(load_u32_be(&msgs[i].shares));
             output[out_idx].new_order_ref = 0;
+            output[out_idx].stock_locate = __builtin_bswap16(msgs[i].stock_locate);
             out_idx++;
         }
         return out_idx;
@@ -279,49 +218,5 @@ private:
     // ITCH integers are big-endian on the wire.
     static inline uint64_t load_u64_be(const void* ptr) {
         return __builtin_bswap64(load_u64_unaligned(ptr));
-    }
-
-    static inline void decode_add_order(const uint8_t* raw, DecodedOrder& out) {
-        const auto* msg = reinterpret_cast<const ItchAddOrder*>(raw);
-        out.type = DecodedOrder::Type::Add;
-        out.order_ref = load_u64_be(&msg->order_ref_num);
-        out.ticker_key = load_ticker(msg->stock);
-        out.price = swap32(load_u32_be(&msg->price));
-        out.shares = swap32(load_u32_be(&msg->shares));
-        out.side = msg->buy_sell_indicator;
-        out.new_order_ref = 0;
-    }
-
-    static inline void decode_execute(const uint8_t* raw, DecodedOrder& out) {
-        const auto* msg = reinterpret_cast<const ItchOrderExecuted*>(raw);
-        out.type = DecodedOrder::Type::Execute;
-        out.order_ref = load_u64_be(&msg->order_ref_num);
-        out.shares = swap32(load_u32_be(&msg->executed_shares));
-        out.ticker_key = 0;
-        out.price = 0;
-        out.side = 0;
-        out.new_order_ref = 0;
-    }
-
-    static inline void decode_delete(const uint8_t* raw, DecodedOrder& out) {
-        const auto* msg = reinterpret_cast<const ItchOrderDelete*>(raw);
-        out.type = DecodedOrder::Type::Delete;
-        out.order_ref = load_u64_be(&msg->order_ref_num);
-        out.ticker_key = 0;
-        out.price = 0;
-        out.shares = 0;
-        out.side = 0;
-        out.new_order_ref = 0;
-    }
-
-    static inline void decode_replace(const uint8_t* raw, DecodedOrder& out) {
-        const auto* msg = reinterpret_cast<const ItchOrderReplace*>(raw);
-        out.type = DecodedOrder::Type::Replace;
-        out.order_ref = load_u64_be(&msg->original_order_ref);
-        out.new_order_ref = load_u64_be(&msg->new_order_ref);
-        out.price = swap32(load_u32_be(&msg->price));
-        out.shares = swap32(load_u32_be(&msg->shares));
-        out.ticker_key = 0;
-        out.side = 0;
     }
 };

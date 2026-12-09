@@ -13,7 +13,8 @@ cmake_install.cmake
 # Compiled executables
 simd_nanoring
 run_experiments
-generate_data
+make_itch
+itch_replay
 
 # IDE / OS
 .vscode/
@@ -26,3 +27,7 @@ PLAN.md
 report/cheatsheet.md
 practice/
 report/padp-final-templates/
+
+# Market data (see tools/fetch_itch.sh)
+data/
+*.itch

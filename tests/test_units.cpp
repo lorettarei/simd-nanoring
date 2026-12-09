@@ -1,7 +1,6 @@
-// Single-threaded unit tests: FlatOrderMap, OrderBook edge cases, decoder.
+// Single-threaded unit tests: FlatOrderMap and book edge cases.
 
 #include "order_book.h"
-#include "simd_decoder.h"
 #include "test_util.h"
 
 #include <chrono>
@@ -13,7 +12,7 @@
 // FlatOrderMap
 // ------------------------------------------------------------------
 
-static LiveOrder lo(uint64_t ref, uint32_t shares) { return {ref, 100, shares, 'B', true}; }
+static LiveOrder lo(uint64_t ref, uint32_t shares) { return {ref, 100, shares, 1, 'B', true}; }
 
 // Keys whose home slot is identical in a map of `capacity` slots.
 static std::vector<uint64_t> colliding_keys(size_t capacity, size_t count) {
@@ -138,44 +137,59 @@ TEST(flat_map_tombstones_do_not_degrade_lookups) {
 }
 
 // ------------------------------------------------------------------
-// OrderBook edge cases (the fuzzer covers these statistically; these pin
-// down specific behaviors with readable expectations)
+// Book edge cases (the fuzzer covers these statistically; these pin down
+// specific behaviors with readable expectations). Symbol = locate 1.
 // ------------------------------------------------------------------
 
-static DecodedOrder add(uint64_t ref, char side, uint32_t price, uint32_t shares) {
+static DecodedOrder msg(DecodedOrder::Type t, uint64_t ref, uint16_t locate = 1) {
     DecodedOrder m{};
-    m.type = DecodedOrder::Type::Add;
+    m.type = t;
     m.order_ref = ref;
+    m.stock_locate = locate;
+    return m;
+}
+static DecodedOrder add(uint64_t ref, char side, uint32_t price, uint32_t shares, uint16_t locate = 1) {
+    DecodedOrder m = msg(DecodedOrder::Type::Add, ref, locate);
     m.side = side;
     m.price = price;
     m.shares = shares;
     return m;
 }
-static DecodedOrder exec(uint64_t ref, uint32_t shares) {
-    DecodedOrder m{};
-    m.type = DecodedOrder::Type::Execute;
-    m.order_ref = ref;
+static DecodedOrder exec(uint64_t ref, uint32_t shares, uint16_t locate = 1) {
+    DecodedOrder m = msg(DecodedOrder::Type::Execute, ref, locate);
     m.shares = shares;
     return m;
 }
-static DecodedOrder del(uint64_t ref) {
-    DecodedOrder m{};
-    m.type = DecodedOrder::Type::Delete;
-    m.order_ref = ref;
+static DecodedOrder cancel(uint64_t ref, uint32_t shares) {
+    DecodedOrder m = msg(DecodedOrder::Type::Cancel, ref);
+    m.shares = shares;
     return m;
 }
+static DecodedOrder del(uint64_t ref) { return msg(DecodedOrder::Type::Delete, ref); }
 static DecodedOrder repl(uint64_t ref, uint64_t new_ref, uint32_t price, uint32_t shares) {
-    DecodedOrder m{};
-    m.type = DecodedOrder::Type::Replace;
-    m.order_ref = ref;
+    DecodedOrder m = msg(DecodedOrder::Type::Replace, ref);
     m.new_order_ref = new_ref;
     m.price = price;
     m.shares = shares;
     return m;
 }
 
+// One manager, inspected through the book of locate 1.
+struct TestBook {
+    ShardedBookManager mgr{1024};
+    void apply(const DecodedOrder& m) { mgr.apply(m); }
+    const OrderBook& book(uint16_t locate = 1) const {
+        static const OrderBook empty;
+        const OrderBook* p = mgr.get_book(locate);
+        return p ? *p : empty;
+    }
+    std::vector<PriceLevel> levels(char side) const { return book().levels(side); }
+    uint32_t best_bid() const { return book().best_bid(); }
+    uint32_t best_ask() const { return book().best_ask(); }
+};
+
 TEST(book_partial_execute_keeps_order_count) {
-    OrderBook b;
+    TestBook b;
     b.apply(add(1, 'B', 100, 10));
     b.apply(add(2, 'B', 100, 10));
     b.apply(exec(1, 4));  // partial: both orders still rest at 100
@@ -187,10 +201,22 @@ TEST(book_partial_execute_keeps_order_count) {
     lv = b.levels('B');
     CHECK_EQ(lv[0].total_shares, 10u);
     CHECK_EQ(lv[0].order_count, 1u);
+    CHECK_EQ(b.mgr.live_order_count(), 1u);
+}
+
+TEST(book_partial_cancel_keeps_order) {
+    TestBook b;
+    b.apply(add(1, 'S', 105, 10));
+    b.apply(cancel(1, 3));
+    CHECK_EQ(b.levels('S')[0].total_shares, 7u);
+    CHECK_EQ(b.levels('S')[0].order_count, 1u);
+    b.apply(exec(1, 7));  // the remaining 7 fill: order and level gone
+    CHECK(b.levels('S').empty());
+    CHECK_EQ(b.mgr.live_order_count(), 0u);
 }
 
 TEST(book_full_execute_removes_level_and_updates_bbo) {
-    OrderBook b;
+    TestBook b;
     b.apply(add(1, 'S', 105, 5));
     b.apply(add(2, 'S', 106, 5));
     CHECK_EQ(b.best_ask(), 105u);
@@ -200,7 +226,7 @@ TEST(book_full_execute_removes_level_and_updates_bbo) {
 }
 
 TEST(book_replace_moves_price_and_keeps_side) {
-    OrderBook b;
+    TestBook b;
     b.apply(add(1, 'B', 100, 10));
     b.apply(add(2, 'B', 99, 10));
     b.apply(repl(1, 3, 98, 7));
@@ -215,9 +241,8 @@ TEST(book_replace_moves_price_and_keeps_side) {
     CHECK_EQ(b.levels('B').size(), 1u);
 }
 
-TEST(book_deeper_than_fixed_level_array) {
-    // More distinct prices than OrderBook::RESERVED_LEVELS on one side.
-    OrderBook b;
+TEST(book_deeper_than_reserved_levels) {
+    TestBook b;
     const uint32_t n = 1000;
     for (uint32_t i = 0; i < n; i++) b.apply(add(i + 1, 'B', 10000 + i, 1));
     CHECK_EQ(b.levels('B').size(), static_cast<size_t>(n));
@@ -229,113 +254,39 @@ TEST(book_deeper_than_fixed_level_array) {
     }
 }
 
-TEST(book_unknown_refs_are_ignored) {
-    OrderBook b;
+TEST(book_unknown_refs_are_ignored_and_counted) {
+    TestBook b;
     b.apply(add(1, 'B', 100, 10));
     b.apply(exec(42, 5));
     b.apply(del(43));
     b.apply(repl(44, 45, 101, 1));
     CHECK_EQ(b.best_bid(), 100u);
     CHECK_EQ(b.levels('B')[0].total_shares, 10u);
-    CHECK_EQ(b.live_order_count(), 1u);
+    CHECK_EQ(b.mgr.live_order_count(), 1u);
+    CHECK_EQ(b.mgr.stats().unknown_ref, 3u);
 }
 
-// ------------------------------------------------------------------
-// Decoder: encode exactly per the ITCH 5.0 spec (big-endian), decode, compare
-// ------------------------------------------------------------------
-
-namespace {
-struct Enc {
-    std::vector<uint8_t> buf;
-    void u8(uint8_t v) { buf.push_back(v); }
-    void be(uint64_t v, int bytes) {
-        for (int i = bytes - 1; i >= 0; i--) buf.push_back(static_cast<uint8_t>(v >> (8 * i)));
-    }
-    void raw(const char* s, size_t n) { buf.insert(buf.end(), s, s + n); }
-    // Writes the 2-byte length prefix, then the message produced by body().
-    template <typename F>
-    void msg(F&& body) {
-        size_t at = buf.size();
-        be(0, 2);
-        body();
-        size_t len = buf.size() - at - 2;
-        buf[at] = static_cast<uint8_t>(len >> 8);
-        buf[at + 1] = static_cast<uint8_t>(len);
-    }
-};
-}  // namespace
-
-TEST(decoder_matches_itch_spec) {
-    const uint64_t ref = 0x0102030405060708ULL, new_ref = 0x1112131415161718ULL;
-    Enc e;
-    e.msg([&] {  // A: type, locate, tracking, ts(6), ref, side, shares, stock, price
-        e.u8('A'); e.be(7, 2); e.be(0, 2); e.be(123456789, 6);
-        e.be(ref, 8); e.u8('S'); e.be(300, 4); e.raw("AAPL    ", 8); e.be(1234500, 4);
-    });
-    e.msg([&] {  // E: type, locate, tracking, ts, ref, executed shares, match number
-        e.u8('E'); e.be(7, 2); e.be(0, 2); e.be(1, 6); e.be(ref, 8); e.be(120, 4); e.be(99, 8);
-    });
-    e.msg([&] {  // U: type, locate, tracking, ts, orig ref, new ref, shares, price
-        e.u8('U'); e.be(7, 2); e.be(0, 2); e.be(2, 6);
-        e.be(ref, 8); e.be(new_ref, 8); e.be(50, 4); e.be(1234600, 4);
-    });
-    e.msg([&] {  // D: type, locate, tracking, ts, ref
-        e.u8('D'); e.be(7, 2); e.be(0, 2); e.be(3, 6); e.be(new_ref, 8);
-    });
-
-    std::vector<DecodedOrder> out(8);
-    size_t n = SimdDecoder::decode_stream(e.buf.data(), e.buf.size(), out.data(), out.size());
-    CHECK_EQ(n, 4u);
-
-    CHECK(out[0].type == DecodedOrder::Type::Add);
-    CHECK_EQ(out[0].order_ref, ref);
-    CHECK_EQ(out[0].side, 'S');
-    CHECK_EQ(out[0].shares, 300u);
-    CHECK_EQ(out[0].price, 1234500u);
-    CHECK_EQ(out[0].ticker_key, ticker_to_key("AAPL    "));
-
-    CHECK(out[1].type == DecodedOrder::Type::Execute);
-    CHECK_EQ(out[1].order_ref, ref);
-    CHECK_EQ(out[1].shares, 120u);
-
-    CHECK(out[2].type == DecodedOrder::Type::Replace);
-    CHECK_EQ(out[2].order_ref, ref);
-    CHECK_EQ(out[2].new_order_ref, new_ref);
-    CHECK_EQ(out[2].shares, 50u);
-    CHECK_EQ(out[2].price, 1234600u);
-
-    CHECK(out[3].type == DecodedOrder::Type::Delete);
-    CHECK_EQ(out[3].order_ref, new_ref);
+TEST(book_symbols_are_isolated_by_locate) {
+    TestBook b;
+    b.apply(add(1, 'B', 100, 10, /*locate=*/1));
+    b.apply(add(2, 'B', 100, 10, /*locate=*/2));
+    b.apply(exec(2, 10, /*locate=*/2));
+    CHECK_EQ(b.book(1).levels('B').size(), 1u);
+    CHECK(b.book(2).levels('B').empty());
+    // An execute whose locate disagrees with the order's Add is applied to
+    // the order's own book, and counted as an anomaly.
+    b.apply(exec(1, 4, /*locate=*/7));
+    CHECK_EQ(b.book(1).levels('B')[0].total_shares, 6u);
+    CHECK_EQ(b.mgr.stats().locate_mismatch, 1u);
+    CHECK(b.mgr.get_book(7) == nullptr);
 }
 
-TEST(decoder_simd_batch_matches_stream_decode) {
-    std::mt19937_64 rng(3);
-    const size_t n = 1003;  // not a multiple of 4: exercises the scalar tail
-    std::vector<ItchAddOrder> raw(n);
-    Enc e;
-    for (size_t i = 0; i < n; i++) {
-        uint64_t ref = rng();
-        uint32_t shares = static_cast<uint32_t>(rng() % 100000);
-        uint32_t price = static_cast<uint32_t>(rng() % 100000000);
-        char side = (rng() & 1) ? 'B' : 'S';
-        char stock[9];
-        std::snprintf(stock, sizeof(stock), "T%07zu", i % 50);
-        e.msg([&] {
-            e.u8('A'); e.be(1, 2); e.be(0, 2); e.be(0, 6);
-            e.be(ref, 8); e.u8(static_cast<uint8_t>(side)); e.be(shares, 4); e.raw(stock, 8); e.be(price, 4);
-        });
-        std::memcpy(&raw[i], e.buf.data() + e.buf.size() - sizeof(ItchAddOrder), sizeof(ItchAddOrder));
-    }
-    std::vector<DecodedOrder> a(n), b(n);
-    CHECK_EQ(SimdDecoder::decode_stream(e.buf.data(), e.buf.size(), a.data(), n), n);
-    CHECK_EQ(SimdDecoder::decode_add_orders_simd(raw.data(), n, b.data()), n);
-    for (size_t i = 0; i < n; i++) {
-        CHECK_EQ(a[i].order_ref, b[i].order_ref);
-        CHECK_EQ(a[i].price, b[i].price);
-        CHECK_EQ(a[i].shares, b[i].shares);
-        CHECK_EQ(a[i].side, b[i].side);
-        CHECK_EQ(a[i].ticker_key, b[i].ticker_key);
-    }
+TEST(book_overfill_is_clamped_and_counted) {
+    TestBook b;
+    b.apply(add(1, 'S', 105, 5));
+    b.apply(exec(1, 9));
+    CHECK(b.levels('S').empty());
+    CHECK_EQ(b.mgr.stats().overfill, 1u);
 }
 
 int main(int argc, char** argv) { return run_tests(argc, argv); }

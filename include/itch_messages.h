@@ -63,17 +63,25 @@ static_assert(sizeof(ItchOrderExecuted) == 31, "ITCH 'E' message must be 31 byte
 static_assert(sizeof(ItchOrderDelete)   == 19, "ITCH 'D' message must be 19 bytes");
 static_assert(sizeof(ItchOrderReplace)  == 35, "ITCH 'U' message must be 35 bytes");
 
-// Canonical internal representation after decoding
+// Canonical internal representation of a book-affecting message.
+//   Add      <- 'A', 'F'
+//   Execute  <- 'E', 'C'   (reduce resting order by `shares`)
+//   Cancel   <- 'X'        (reduce resting order by `shares`)
+//   Delete   <- 'D'
+//   Replace  <- 'U'        (order_ref -> new_order_ref, new price/shares, same side)
+// Fields are ordered to pack into 40 bytes (fits one 64-byte journal slot).
 struct DecodedOrder {
-    enum class Type : uint8_t { Add = 0, Execute, Delete, Replace };
+    enum class Type : uint8_t { Add = 0, Execute, Cancel, Delete, Replace };
     Type type;
-    uint64_t order_ref;
-    uint64_t ticker_key;      // 8-byte stock symbol as integer for fast comparison
-    uint32_t price;
+    char side;                // 'B' or 'S' (Add; informational elsewhere)
+    uint16_t stock_locate;    // ITCH per-day symbol index; present on every message
     uint32_t shares;
-    char side;                // 'B' or 'S'
+    uint32_t price;           // 4 implied decimal places
+    uint64_t order_ref;
     uint64_t new_order_ref;   // only for Replace
+    uint64_t ticker_key;      // 8-byte symbol as integer (Add only; 0 otherwise)
 };
+static_assert(sizeof(DecodedOrder) == 40, "DecodedOrder layout changed");
 
 inline uint64_t ticker_to_key(const char* stock) {
     uint64_t key = 0;

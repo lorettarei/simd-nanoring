@@ -67,8 +67,11 @@ jobs:
 
       - name: Every README block is still generated
         run: |
+          ./build/make_itch "$RUNNER_TEMP/s.itch" --messages 200000 --symbols 300
+          ./build/itch_replay "$RUNNER_TEMP/s.itch" --verify --markdown "$RUNNER_TEMP/itch.md"
           cp README.md "$RUNNER_TEMP/README.md"
-          python3 tools/update_readme.py --bench "$RUNNER_TEMP/bench.md" --readme "$RUNNER_TEMP/README.md"
+          python3 tools/update_readme.py --bench "$RUNNER_TEMP/bench.md" --bench "$RUNNER_TEMP/itch.md" \
+            --readme "$RUNNER_TEMP/README.md"
 
   sanitizers:
     strategy:
@@ -114,7 +117,7 @@ jobs:
           -DNANORING_FUZZ_MESSAGES=2000000
 
       - name: Build tests
-        run: cmake --build build -j4 --target test_units test_concurrency fuzz_book
+        run: cmake --build build -j4 --target test_units test_itch test_concurrency fuzz_book make_itch itch_replay
 
       - name: Tests under ${{ matrix.sanitize }}
         run: ctest --test-dir build --output-on-failure

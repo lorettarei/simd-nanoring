@@ -6,9 +6,11 @@
 #include "pipeline.h"
 #include "routed_pipeline.h"
 #include "spsc_queue.h"
+#include "itch_codec.h"
 #include "test_util.h"
 
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <set>
 #include <thread>
@@ -130,22 +132,22 @@ bool same_book(const OrderBook& a, const OrderBook& b) {
                 x[i].order_count != y[i].order_count)
                 return false;
     }
-    return a.live_order_count() == b.live_order_count() && a.best_bid() == b.best_bid() &&
-           a.best_ask() == b.best_ask();
+    return a.best_bid() == b.best_bid() && a.best_ask() == b.best_ask();
 }
 
 struct Fixture {
     std::vector<DecodedOrder> orders;
-    std::vector<uint64_t> symbols;
+    std::vector<uint16_t> locates;
     std::unique_ptr<ShardedBookManager> single;
 
     Fixture() {
         OrderFlowGenerator::Config cfg;
         cfg.seed = 11;
         cfg.num_symbols = 37;  // not a multiple of any thread count
+        cfg.zipf_s = 1.0;      // skewed, so the greedy shard map differs from the hash one
         OrderFlowGenerator gen(cfg);
         orders = gen.generate(150000);
-        symbols = gen.symbol_keys();
+        locates = gen.symbol_locates();
         single = std::make_unique<ShardedBookManager>();
         for (auto& m : orders) single->apply(m);
     }
@@ -159,27 +161,32 @@ const Fixture& fixture() {
 // Every symbol is owned by exactly one shard and equals the single-threaded book.
 void check_shards(const std::vector<ShardedBookManager>& shards) {
     const Fixture& f = fixture();
-    std::set<uint64_t> owned;
-    size_t total = 0;
+    std::set<uint16_t> owned;
+    size_t total = 0, live = 0;
     for (auto& sh : shards) {
         total += sh.total_messages();
-        sh.for_each_book([&](uint64_t key, const OrderBook& book) {
-            if (!owned.insert(key).second) FAIL_MSG("symbol owned by two shards");
-            const OrderBook* ref = f.single->get_book(key);
+        live += sh.live_order_count();
+        sh.for_each_book([&](uint16_t loc, const OrderBook& book) {
+            if (!owned.insert(loc).second) FAIL_MSG("symbol owned by two shards");
+            const OrderBook* ref = f.single->get_book(loc);
             CHECK(ref != nullptr);
             if (!same_book(book, *ref)) FAIL_MSG("shard book differs from single-threaded book");
         });
     }
-    CHECK_EQ(owned.size(), f.symbols.size());
+    CHECK_EQ(owned.size(), f.locates.size());
     CHECK_EQ(total, f.orders.size());
+    CHECK_EQ(live, f.single->live_order_count());
 }
 }  // namespace
 
-// Symbols must spread across shards. Two key families: generator symbols
-// (differ only in trailing bytes) and real-looking tickers sharing prefixes.
+// Symbols must spread across shards. Key families: consecutive stock_locates
+// (what routing uses), generator tickers (differ only in trailing bytes), and
+// real-looking tickers sharing prefixes.
 TEST(shard_for_spreads_symbols) {
     std::vector<uint64_t> gen_keys;
     for (size_t i = 0; i < 64; i++) gen_keys.push_back(OrderFlowGenerator::make_ticker_key(i));
+    std::vector<uint64_t> locate_keys;
+    for (uint64_t l = 1; l <= 64; l++) locate_keys.push_back(l);
     std::vector<uint64_t> real_keys;
     for (const char* t : {"GOOG    ", "GOOGL   ", "BRK.A   ", "BRK.B   ", "SPY     ", "SPYG    ",
                           "SPYV    ", "SPYD    ", "QQQ     ", "QQQM    ", "QQQJ    ", "TSLA    ",
@@ -188,15 +195,82 @@ TEST(shard_for_spreads_symbols) {
     // Catch pathological piling (the old hash sent all 64 generator symbols to
     // one shard), not ordinary randomness: no shard may hold more than ~2x
     // its fair share, and with 64 keys no shard may be empty.
-    for (const auto* keys : {&gen_keys, &real_keys}) {
+    for (const auto* keys : {&gen_keys, &locate_keys, &real_keys}) {
         for (size_t n : {2, 4, 8}) {
             std::vector<size_t> per(n, 0);
             for (uint64_t k : *keys) per[shard_for(k, n)]++;
             size_t fair = keys->size() / n;
             for (size_t c : per) {
                 if (c > 2 * fair + 1) FAIL_MSG(n << " shards: one shard got " << c << " of " << keys->size());
-                if (keys == &gen_keys && c == 0) FAIL_MSG(n << " shards: a shard got no symbols");
+                if (keys != &real_keys && c == 0) FAIL_MSG(n << " shards: a shard got no symbols");
             }
+        }
+    }
+}
+
+// Greedy (LPT) assignment must beat hashing on skewed load, and never put a
+// symbol on a shard that does not exist.
+TEST(greedy_shard_map_balances_skewed_load) {
+    std::vector<uint64_t> load(ShardMap::NUM_LOCATES, 0);
+    for (size_t i = 0; i < 500; i++) load[i + 1] = static_cast<uint64_t>(1e6 / std::pow(i + 1.0, 1.1));
+    for (size_t n : {2, 4, 8}) {
+        ShardMap h = ShardMap::hashed(n), g = ShardMap::greedy(load, n);
+        CHECK(g.imbalance(load) <= h.imbalance(load));
+        // LPT is within 4/3 of optimal; optimal >= max(1, biggest symbol / fair share).
+        double fair = 0;
+        for (auto v : load) fair += static_cast<double>(v);
+        fair /= static_cast<double>(n);
+        double lower = std::max(1.0, static_cast<double>(load[1]) / fair);
+        CHECK(g.imbalance(load) <= lower * 4.0 / 3.0 + 1e-9);
+        for (size_t loc = 0; loc < ShardMap::NUM_LOCATES; loc++) CHECK(g(static_cast<uint16_t>(loc)) < n);
+    }
+}
+
+TEST(pipelines_with_greedy_map_match_single_thread) {
+    const Fixture& f = fixture();
+    std::vector<uint64_t> load(ShardMap::NUM_LOCATES, 0);
+    for (auto& m : f.orders) load[m.stock_locate]++;
+    for (size_t threads : {2, 4}) {
+        ShardMap map = ShardMap::greedy(load, threads);
+        Pipeline::Config bc;
+        bc.num_book_threads = threads;
+        bc.measure_latency = false;
+        bc.keep_books = true;
+        bc.shard_map = &map;
+        bc.locates = &f.locates;
+        check_shards(Pipeline(bc).run(f.orders.data(), f.orders.size()).books);
+
+        RoutedPipeline::Config rc;
+        rc.num_book_threads = threads;
+        rc.measure_latency = false;
+        rc.keep_books = true;
+        rc.shard_map = &map;
+        check_shards(RoutedPipeline(rc).run(f.orders.data(), f.orders.size()).books);
+    }
+}
+
+// End to end from ITCH bytes: the producer parses, book threads consume.
+TEST(pipeline_run_itch_matches_single_thread) {
+    const Fixture& f = fixture();
+    itch::Writer w;
+    w.system_event('O', 0);
+    for (size_t i = 0; i < f.orders.size(); i++) {
+        w.order(f.orders[i], i, static_cast<unsigned>(i));
+        if (i % 50 == 0) w.raw('P', f.orders[i].stock_locate, i);
+    }
+    std::vector<uint64_t> load(ShardMap::NUM_LOCATES, 0);
+    for (auto& m : f.orders) load[m.stock_locate]++;
+    for (size_t threads : {1, 3, 4}) {
+        ShardMap greedy = ShardMap::greedy(load, threads);
+        const ShardMap* maps[] = {nullptr, &greedy};
+        for (const ShardMap* map : maps) {
+            Pipeline::Config cfg;
+            cfg.num_book_threads = threads;
+            cfg.keep_books = true;
+            cfg.shard_map = map;
+            auto r = Pipeline(cfg).run_itch(w.buf.data(), w.buf.size());
+            CHECK_EQ(r.total_messages, f.orders.size());
+            check_shards(r.books);
         }
     }
 }

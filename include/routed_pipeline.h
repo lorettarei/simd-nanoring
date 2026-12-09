@@ -20,7 +20,8 @@ public:
     struct Config {
         size_t num_book_threads = 4;
         bool measure_latency = true;
-        const std::vector<uint64_t>* symbols = nullptr;  // see Pipeline::Config
+        const std::vector<uint16_t>* locates = nullptr;  // see Pipeline::Config
+        const ShardMap* shard_map = nullptr;
         bool keep_books = false;  // move final books into Results (tests)
     };
 
@@ -59,12 +60,11 @@ public:
             publish_ts.resize(num_orders, 0);
         }
 
-        auto get_shard = [this](uint64_t ticker_key) -> size_t {
-            return shard_for(ticker_key, config_.num_book_threads);
-        };
+        ShardMap hashed = config_.shard_map ? ShardMap::hashed(1) : ShardMap::hashed(config_.num_book_threads);
+        const ShardMap& get_shard = config_.shard_map ? *config_.shard_map : hashed;
 
-        if (config_.symbols)
-            for (uint64_t k : *config_.symbols) shard_managers[get_shard(k)].register_symbol(k);
+        if (config_.locates)
+            for (uint16_t l : *config_.locates) shard_managers[get_shard(l)].register_symbol(l);
 
         auto start_time = std::chrono::high_resolution_clock::now();
 
@@ -126,7 +126,7 @@ public:
                         now - start_time).count());
             }
 
-            size_t shard = get_shard(orders[i].ticker_key);
+            size_t shard = get_shard(orders[i].stock_locate);
             batches[shard].push_back(orders[i]);
 
             if (batches[shard].size() >= BATCH_SIZE) {

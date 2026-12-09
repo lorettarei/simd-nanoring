@@ -52,7 +52,8 @@ std::vector<Scenario> scenarios(uint64_t seed) {
     crowded.max_depth = 5;
     crowded.max_shares = 3;
     crowded.pct_add = 40;
-    crowded.pct_execute = 30;
+    crowded.pct_execute = 25;
+    crowded.pct_cancel = 5;
     crowded.pct_delete = 20;
     crowded.pct_replace = 10;
     v.push_back({"crowded", crowded});
@@ -61,31 +62,35 @@ std::vector<Scenario> scenarios(uint64_t seed) {
     auto churn = base;
     churn.num_symbols = 8;
     churn.pct_add = 30;
-    churn.pct_execute = 10;
+    churn.pct_execute = 8;
+    churn.pct_cancel = 2;
     churn.pct_delete = 20;
     churn.pct_replace = 40;
     churn.max_live_per_symbol = 500;
     v.push_back({"replace_churn", churn});
-    return v;
-}
 
-std::string key_name(uint64_t key) {
-    char buf[9] = {};
-    std::memcpy(buf, &key, 8);
-    return buf;
+    // Skewed: many symbols, Zipf activity (a few symbols dominate, like a
+    // real feed); sparse locates exercise book creation across the table.
+    auto skewed = base;
+    skewed.num_symbols = 3000;
+    skewed.zipf_s = 1.1;
+    skewed.max_live_per_symbol = 5000;
+    v.push_back({"skewed", skewed});
+    return v;
 }
 
 const char* type_name(DecodedOrder::Type t) {
     switch (t) {
         case DecodedOrder::Type::Add: return "Add";
         case DecodedOrder::Type::Execute: return "Execute";
+        case DecodedOrder::Type::Cancel: return "Cancel";
         case DecodedOrder::Type::Delete: return "Delete";
         case DecodedOrder::Type::Replace: return "Replace";
     }
     return "?";
 }
 
-bool compare_levels(const char* scen, size_t i, uint64_t key, char side,
+bool compare_levels(const char* scen, size_t i, uint16_t locate, char side,
                     const std::vector<PriceLevel>& got, const std::vector<PriceLevel>& want) {
     size_t n = std::max(got.size(), want.size());
     for (size_t k = 0; k < n; k++) {
@@ -94,9 +99,8 @@ bool compare_levels(const char* scen, size_t i, uint64_t key, char side,
                   got[k].order_count == want[k].order_count;
         if (ok) continue;
         std::fprintf(stderr,
-                     "[%s] msg #%zu: %s level %zu of symbol %s differs (fast depth %zu, ref depth %zu)\n",
-                     scen, i, side == 'B' ? "bid" : "ask", k,
-                     key_name(key).c_str(), got.size(), want.size());
+                     "[%s] msg #%zu: %s level %zu of locate %u differs (fast depth %zu, ref depth %zu)\n",
+                     scen, i, side == 'B' ? "bid" : "ask", k, locate, got.size(), want.size());
         auto pr = [](const char* who, const std::vector<PriceLevel>& v, size_t k) {
             if (k < v.size())
                 std::fprintf(stderr, "    %s: price=%u shares=%u orders=%u\n", who, v[k].price,
@@ -115,20 +119,28 @@ size_t g_max_depth = 0;  // deepest side seen at any full compare
 
 bool full_compare(const char* scen, size_t i, const ShardedBookManager& fast,
                   const ReferenceMarket& ref) {
-    for (auto& [key, rb] : ref.books()) {
-        g_max_depth = std::max({g_max_depth, rb.levels('B').size(), rb.levels('S').size()});
-        const OrderBook* fb = fast.get_book(key);
-        if (!fb) {
-            std::fprintf(stderr, "[%s] msg #%zu: fast book missing a symbol\n", scen, i);
-            return false;
-        }
-        if (!compare_levels(scen, i, key, 'B', fb->levels('B'), rb.levels('B'))) return false;
-        if (!compare_levels(scen, i, key, 'S', fb->levels('S'), rb.levels('S'))) return false;
-        if (fb->live_order_count() != rb.live_order_count()) {
-            std::fprintf(stderr, "[%s] msg #%zu: live orders fast=%zu ref=%zu\n", scen, i,
-                         fb->live_order_count(), rb.live_order_count());
-            return false;
-        }
+    static const std::vector<PriceLevel> none;
+    bool ok = true;
+    ref.for_each_locate([&](uint16_t loc) {
+        if (!ok) return;
+        auto rb = ref.levels(loc, 'B'), ra = ref.levels(loc, 'S');
+        g_max_depth = std::max({g_max_depth, rb.size(), ra.size()});
+        const OrderBook* fb = fast.get_book(loc);
+        ok = compare_levels(scen, i, loc, 'B', fb ? fb->levels('B') : none, rb) &&
+             compare_levels(scen, i, loc, 'S', fb ? fb->levels('S') : none, ra);
+    });
+    if (!ok) return false;
+    if (fast.live_order_count() != ref.live_order_count()) {
+        std::fprintf(stderr, "[%s] msg #%zu: live orders fast=%zu ref=%zu\n", scen, i,
+                     fast.live_order_count(), ref.live_order_count());
+        return false;
+    }
+    const auto& st = fast.stats();
+    if (st.unknown_ref || st.overfill || st.locate_mismatch) {
+        std::fprintf(stderr, "[%s] msg #%zu: anomalies on a valid flow: unknown_ref=%llu overfill=%llu "
+                     "locate_mismatch=%llu\n", scen, i, (unsigned long long)st.unknown_ref,
+                     (unsigned long long)st.overfill, (unsigned long long)st.locate_mismatch);
+        return false;
     }
     return true;
 }
@@ -145,15 +157,15 @@ bool run(const Scenario& sc, size_t n, size_t full_every) {
         fast->apply(m);
         ref.apply(m);
 
-        const OrderBook* fb = fast->get_book(m.ticker_key);
-        const ReferenceBook* rb = ref.get(m.ticker_key);
-        if (!fb || fb->best_bid() != rb->best_bid() || fb->best_ask() != rb->best_ask()) {
+        const OrderBook* fb = fast->get_book(m.stock_locate);
+        uint32_t fbid = fb ? fb->best_bid() : 0, fask = fb ? fb->best_ask() : 0;
+        if (fbid != ref.best_bid(m.stock_locate) || fask != ref.best_ask(m.stock_locate)) {
             std::fprintf(stderr,
-                         "[%s] msg #%zu (%s ref=%llu side=%c price=%u shares=%u): BBO mismatch\n"
+                         "[%s] msg #%zu (%s ref=%llu locate=%u price=%u shares=%u): BBO mismatch\n"
                          "    fast bid=%u ask=%u | ref bid=%u ask=%u\n",
-                         sc.name, i, type_name(m.type), (unsigned long long)m.order_ref, m.side,
-                         m.price, m.shares, fb ? fb->best_bid() : 0, fb ? fb->best_ask() : 0,
-                         rb->best_bid(), rb->best_ask());
+                         sc.name, i, type_name(m.type), (unsigned long long)m.order_ref,
+                         m.stock_locate, m.price, m.shares, fbid, fask,
+                         ref.best_bid(m.stock_locate), ref.best_ask(m.stock_locate));
             full_compare(sc.name, i, *fast, ref);
             return false;
         }
@@ -163,9 +175,9 @@ bool run(const Scenario& sc, size_t n, size_t full_every) {
 
     double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const auto& st = gen.stats();
-    std::printf("  %-14s %10zu msgs  OK  %5.1fs | max depth %4zu | partial/full fills %zu/%zu | "
-                "replace same/new price %zu/%zu\n",
-                sc.name, n, s, g_max_depth, st.partial_fills, st.full_fills,
+    std::printf("  %-14s %10zu msgs  OK  %5.1fs | max depth %4zu | fills partial/full %zu/%zu | "
+                "partial cancels %zu | replace same/new price %zu/%zu\n",
+                sc.name, n, s, g_max_depth, st.partial_fills, st.full_fills, st.partial_cancels,
                 st.replace_same_price, st.replace_new_price);
     return true;
 }

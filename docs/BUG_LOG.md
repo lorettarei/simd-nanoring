@@ -71,3 +71,24 @@ Every bug found while adding verification, with how it was found and how it was 
 - **Cause:** The output path was hard-coded as `../benchmarks.md`, relative to the working directory; `run.sh` runs from the repo root.
 - **Effect:** README and `benchmarks.md` drifted apart (~30% different numbers).
 - **Fix:** Default path from CMake's source dir; README tables are generated from `benchmarks.md` and checked in CI.
+
+## Found while moving to real ITCH data
+
+### 11. One order map per symbol would need ~200 GB on a real day
+
+- **Cause:** Each `OrderBook` owned a 1M-slot (24 MB) order map. That was fine for 64 synthetic symbols, but a real ITCH day has ~8,800 symbols: ~200 GB. Shards were also capped at 512 symbols and silently dropped messages for the rest.
+- **Found by:** sizing the design against the real feed before downloading it.
+- **Fix:** One order map per *shard* (ITCH order references are unique for the whole day), and a price-level-only book per symbol found by `stock_locate`. Memory now scales with live orders. Messages for an order are matched by reference, and a message whose `stock_locate` disagrees with its order's Add is counted (`locate_mismatch`) instead of trusted.
+
+### 12. The old decoder silently skipped what it did not understand
+
+- **Cause:** `decode_stream` handled 4 of the 23 ITCH 5.0 message types and skipped every other type, wrong lengths included, without a trace. On a real file that would have dropped `F` (Add with MPID), `C` (Execute with price) and `X` (Cancel) — all of which change the book.
+- **Fix:** `itch_codec.h` validates every message against its spec length and throws on unknown types, wrong lengths, and truncation. All book-affecting types (A F E C X D U) are handled. The parser is tested against a hand-written byte encoding of the spec, not against the project's own encoder.
+
+### 13. Sanitizer runs that were not sanitized
+
+- **Symptom:** The "ASan" and "TSan" suites passed suspiciously fast (0.3 s instead of ~3 s).
+- **Cause:** macOS had purged the week-old `/tmp/build-asan` and `/tmp/build-tsan`. Reconfiguring them with `cmake -S . -B ...` recreated plain Release builds, because the `-DNANORING_SANITIZE` flag was not passed again. Every test "passed under sanitizers" without any instrumentation.
+- **Found by:** the run time, then `nm` showing no `__asan_report*` / `__tsan_*` symbols. CI was unaffected because it always configures from scratch with the flag.
+- **Fix:** Re-ran with the flag and checked the instrumentation is present; all suites pass instrumented. Also tightened the corrupted-file test to pass only when the verifier reports the injected faults: a sanitizer abort used to satisfy `WILL_FAIL` too.
+- **Lesson:** verify that the verification ran.

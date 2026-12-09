@@ -21,6 +21,9 @@
 #include "routed_pipeline.h"
 #include "bench_harness.h"
 #include "order_flow_generator.h"
+#include "itch_codec.h"
+#include "mapped_file.h"
+#include <unordered_map>
 
 // ============================================================
 // DATA GENERATION
@@ -33,13 +36,9 @@ struct TestData {
 
 static OrderFlowGenerator::Config g_flow_cfg;  // defaults: 64 symbols, ITCH-like mix
 
-TestData generate_test_data(size_t num_messages, uint64_t seed = 42) {
-    TestData data;
-    g_flow_cfg.seed = seed;
-    OrderFlowGenerator gen(g_flow_cfg);
-    data.orders = gen.generate(num_messages);
-
-    // Raw wire-format Add Orders for the decode benchmark (big-endian fields).
+// Raw wire-format Add Orders for the decode benchmark (big-endian fields).
+static void build_raw_adds(TestData& data) {
+    size_t num_messages = data.orders.size();
     data.raw_add_orders.resize(num_messages);
     for (size_t i = 0; i < num_messages; i++) {
         const DecodedOrder& o = data.orders[i];
@@ -51,7 +50,47 @@ TestData generate_test_data(size_t num_messages, uint64_t seed = 42) {
         raw.shares = __builtin_bswap32(o.shares);
         std::memcpy(raw.stock, &o.ticker_key, 8);
         raw.price = __builtin_bswap32(o.price);
+        raw.stock_locate = __builtin_bswap16(o.stock_locate);
     }
+}
+
+TestData generate_test_data(size_t num_messages, uint64_t seed = 42) {
+    TestData data;
+    g_flow_cfg.seed = seed;
+    OrderFlowGenerator gen(g_flow_cfg);
+    data.orders = gen.generate(num_messages);
+    build_raw_adds(data);
+    return data;
+}
+
+// First `num_messages` book-affecting messages of a real ITCH file, parsed
+// in chunks so only the needed prefix of a multi-GB file is touched.
+TestData load_itch_prefix(const std::string& path, size_t num_messages) {
+    struct Take {
+        std::vector<DecodedOrder>* out;
+        size_t want;
+        void on_order(const DecodedOrder& o) {
+            if (out->size() < want) out->push_back(o);
+        }
+        void on_stock_directory(uint16_t, const char*) {}
+        void on_system_event(char, uint64_t) {}
+    };
+    TestData data;
+    data.orders.reserve(num_messages);
+    MappedFile file(path);
+    Take take{&data.orders, num_messages};
+    const size_t CHUNK = size_t(64) << 20;
+    size_t off = 0;
+    while (off < file.size() && data.orders.size() < num_messages) {
+        size_t len = std::min(CHUNK, file.size() - off);
+        bool last = off + len == file.size();
+        size_t used = itch::parse(file.data() + off, len, take, nullptr, /*allow_partial_tail=*/!last);
+        if (used == 0) throw std::runtime_error("ITCH message larger than chunk");
+        off += used;
+    }
+    if (data.orders.size() < num_messages)
+        std::cout << "  note: file has only " << data.orders.size() << " book messages\n";
+    build_raw_adds(data);
     return data;
 }
 
@@ -67,6 +106,7 @@ TestData generate_test_data(size_t num_messages, uint64_t seed = 42) {
 struct Options {
     int runs = 10;
     size_t messages = 20000000;
+    std::string itch;  // if set, use the start of this real ITCH file instead of the generator
     std::string out =
 #ifdef NANORING_SOURCE_DIR
         std::string(NANORING_SOURCE_DIR) + "/benchmarks.md";
@@ -130,7 +170,7 @@ static void banner(const char* title) {
               << std::string(70, '=') << "\n";
 }
 
-static std::vector<uint64_t> g_symbols;  // symbol universe, filled in main()
+static std::vector<uint16_t> g_locates;  // symbol universe (stock_locates), filled in main()
 
 // Keeps the optimizer from deleting benchmark loops whose result is unused.
 static volatile size_t g_sink;
@@ -181,9 +221,25 @@ void experiment_simd_decode(const TestData& data) {
     record(dec, "SIMD vectorized (4-wide batch)", n, simd, scalar.median,
            "decoded=" + std::to_string(decoded));
 
-    // Downstream filter: "find all orders for one symbol with price > $250".
-    const uint64_t target_ticker = OrderFlowGenerator::make_ticker_key(0);
-    const uint32_t price_threshold = 250 * 10000;
+    // Downstream filter: "find all orders for the busiest symbol priced above
+    // that symbol's median" (works the same on synthetic and real data).
+    uint64_t target_ticker = 0;
+    uint32_t price_threshold = 0;
+    {
+        std::unordered_map<uint64_t, size_t> freq;
+        for (size_t i = 0; i < n; i++)
+            if (output[i].ticker_key) freq[output[i].ticker_key]++;
+        size_t best = 0;
+        for (auto& [k, c] : freq)
+            if (c > best || (c == best && k < target_ticker)) best = c, target_ticker = k;
+        std::vector<uint32_t> prices;
+        for (size_t i = 0; i < n; i++)
+            if (output[i].ticker_key == target_ticker) prices.push_back(output[i].price);
+        if (!prices.empty()) {
+            std::nth_element(prices.begin(), prices.begin() + prices.size() / 2, prices.end());
+            price_threshold = prices[prices.size() / 2];
+        }
+    }
     auto& lay = section("layout", "Data Layout: AoS vs SoA (downstream filter)",
                         "time ratio vs. AoS scan");
 
@@ -367,7 +423,7 @@ void experiment_pipeline(const TestData& data) {
             Pipeline::Config cfg;
             cfg.num_book_threads = t;
             cfg.measure_latency = false;
-            cfg.symbols = &g_symbols;
+            cfg.locates = &g_locates;
             Pipeline p(cfg);
             auto r = p.run(data.orders.data(), n);
             counts = r.thread_message_counts;
@@ -387,7 +443,7 @@ void experiment_pipeline(const TestData& data) {
             RoutedPipeline::Config cfg;
             cfg.num_book_threads = t;
             cfg.measure_latency = false;
-            cfg.symbols = &g_symbols;
+            cfg.locates = &g_locates;
             RoutedPipeline p(cfg);
             auto r = p.run(data.orders.data(), n);
             counts = r.thread_message_counts;
@@ -407,44 +463,32 @@ void experiment_book_throughput(const TestData& data) {
     banner("EXPERIMENT 4: Order Book Computation Throughput");
     size_t n = data.orders.size();
     auto& sec = section("book", "Order Book Computation (no journal, pre-partitioned input)",
-                        "time ratio vs. single book");
+                        "time ratio vs. one manager on one thread");
 
     std::string extra;
-    auto single = measure(g_opt.runs, [&] {
-        auto book = std::make_unique<OrderBook>();
-        book->reserve_orders();
-        auto start = BenchClock::now();
-        for (size_t i = 0; i < n; i++) book->apply(data.orders[i]);
-        auto end = BenchClock::now();
-        extra = "adds=" + std::to_string(book->stats().adds) +
-                " execs=" + std::to_string(book->stats().executes);
-        return elapsed_ms(start, end);
-    });
-    record(sec, "Single book (all symbols, sequential)", n, single, single.median, extra);
-
     auto sharded = measure(g_opt.runs, [&] {
         auto mgr = std::make_unique<ShardedBookManager>();
-        for (uint64_t k : g_symbols) mgr->register_symbol(k);
+        for (uint16_t l : g_locates) mgr->register_symbol(l);
         auto start = BenchClock::now();
         for (size_t i = 0; i < n; i++) mgr->apply(data.orders[i]);
         auto end = BenchClock::now();
         extra = "symbols=" + std::to_string(mgr->symbol_count());
         return elapsed_ms(start, end);
     });
-    record(sec, "Sharded manager (sequential)", n, sharded, single.median, extra);
+    record(sec, "1 manager, 1 thread (sequential)", n, sharded, sharded.median, extra);
 
     for (int num_shards : {2, 4, 8}) {
         std::vector<std::vector<DecodedOrder>> partitions(num_shards);
         for (size_t i = 0; i < n; i++) {
-            partitions[shard_for(data.orders[i].ticker_key, num_shards)].push_back(data.orders[i]);
+            partitions[shard_for(data.orders[i].stock_locate, num_shards)].push_back(data.orders[i]);
         }
-        std::vector<std::vector<uint64_t>> part_symbols(num_shards);
+        std::vector<std::vector<uint16_t>> part_symbols(num_shards);
         for (int sh = 0; sh < num_shards; sh++)
-            part_symbols[sh] = unique_tickers(partitions[sh].data(), partitions[sh].size());
+            part_symbols[sh] = unique_locates(partitions[sh].data(), partitions[sh].size());
         auto st = measure(g_opt.runs, [&] {
             std::vector<ShardedBookManager> managers(num_shards);
             for (int sh = 0; sh < num_shards; sh++)
-                for (uint64_t k : part_symbols[sh]) managers[sh].register_symbol(k);
+                for (uint16_t l : part_symbols[sh]) managers[sh].register_symbol(l);
             auto start = BenchClock::now();
             std::vector<std::thread> threads;
             for (int s = 0; s < num_shards; s++) {
@@ -461,7 +505,7 @@ void experiment_book_throughput(const TestData& data) {
             return elapsed_ms(start, end);
         });
         record(sec, "Parallel sharded (" + std::to_string(num_shards) + " threads)", n, st,
-               single.median, extra);
+               sharded.median, extra);
     }
 }
 
@@ -615,10 +659,17 @@ bool write_results_markdown() {
     f << "<!-- BENCH:env:BEGIN -->\n";
     f << "**Platform:** " << platform_string() << "  \n";
     f << "**Compiler:** " << compiler_string() << ", `-O3 -march=native`  \n";
+    if (!g_opt.itch.empty()) {
+        std::string base = g_opt.itch.substr(g_opt.itch.find_last_of('/') + 1);
+        f << "**Workload:** first " << commas(static_cast<double>(g_opt.messages))
+          << " book-affecting messages of ITCH 5.0 file `" << base << "`, "
+          << g_locates.size() << " symbols  \n";
+    } else
     f << "**Workload:** " << commas(static_cast<double>(g_opt.messages))
       << " synthetic messages from `OrderFlowGenerator` (valid flow: every Execute / Delete / Replace "
          "hits a live order), " << g_flow_cfg.num_symbols << " symbols, " << g_flow_cfg.pct_add << "% Add / "
-      << g_flow_cfg.pct_execute << "% Execute / " << g_flow_cfg.pct_delete << "% Delete / "
+      << g_flow_cfg.pct_execute << "% Execute / " << g_flow_cfg.pct_cancel << "% Cancel / "
+      << g_flow_cfg.pct_delete << "% Delete / "
       << g_flow_cfg.pct_replace << "% Replace  \n";
     f << "**Method:** each configuration runs once as a discarded warm-up, then "
       << g_opt.runs << " timed runs. Throughput is computed from the **median** time. "
@@ -677,9 +728,10 @@ bool write_results_markdown() {
 // ============================================================
 
 static void usage(const char* argv0) {
-    std::cerr << "usage: " << argv0 << " [--runs N] [--messages M] [--out PATH]\n"
+    std::cerr << "usage: " << argv0 << " [--runs N] [--messages M] [--itch FILE] [--out PATH]\n"
               << "  --runs N       timed runs per configuration after 1 warm-up (default 10)\n"
               << "  --messages M   messages per run (default 20000000)\n"
+              << "  --itch FILE    use the first M book messages of a real ITCH 5.0 file\n"
               << "  --out PATH     markdown output (default <repo>/benchmarks.md)\n";
 }
 
@@ -693,6 +745,7 @@ int main(int argc, char* argv[]) {
         if (a == "--runs") g_opt.runs = std::stoi(next());
         else if (a == "--messages") g_opt.messages = std::stoull(next());
         else if (a == "--out") g_opt.out = next();
+        else if (a == "--itch") g_opt.itch = next();
         else { usage(argv[0]); return a == "-h" || a == "--help" ? 0 : 2; }
     }
     if (g_opt.runs < 1 || g_opt.messages < 1000) { usage(argv[0]); return 2; }
@@ -702,10 +755,22 @@ int main(int argc, char* argv[]) {
     std::cout << "Compiler: " << compiler_string() << "\n";
     std::cout << "Runs per config: 1 warm-up + " << g_opt.runs << " timed\n";
 
-    std::cout << "\nGenerating " << g_opt.messages << " test messages...\n";
-    auto data = generate_test_data(g_opt.messages);
-    g_symbols = unique_tickers(data.orders.data(), data.orders.size());
-    std::cout << "Symbols: " << g_symbols.size() << "\n";
+    TestData data;
+    if (!g_opt.itch.empty()) {
+        std::cout << "\nLoading " << g_opt.messages << " book messages from " << g_opt.itch << "...\n";
+        try {
+            data = load_itch_prefix(g_opt.itch, g_opt.messages);
+        } catch (const std::exception& e) {
+            std::cerr << "error: " << e.what() << "\n";
+            return 1;
+        }
+        g_opt.messages = data.orders.size();
+    } else {
+        std::cout << "\nGenerating " << g_opt.messages << " test messages...\n";
+        data = generate_test_data(g_opt.messages);
+    }
+    g_locates = unique_locates(data.orders.data(), data.orders.size());
+    std::cout << "Symbols: " << g_locates.size() << "\n";
 
     experiment_simd_decode(data);
     experiment_journal(data);

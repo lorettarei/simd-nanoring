@@ -48,16 +48,18 @@ target_link_libraries(run_experiments Threads::Threads)
 # Default output path for benchmarks.md, independent of the working directory
 target_compile_definitions(run_experiments PRIVATE NANORING_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
-# Mock data generator (kept for compatibility)
-add_executable(generate_data tools/generator.cpp)
-target_include_directories(generate_data PRIVATE ${CMAKE_SOURCE_DIR}/include)
+# ITCH tools: synthetic day-file writer and replay / verify / load-balance report
+add_executable(make_itch tools/make_itch.cpp)
+target_include_directories(make_itch PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_executable(itch_replay tools/itch_replay.cpp)
+target_include_directories(itch_replay PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/tests)
 
 # ------------------------------------------------------------------
 # Tests (ctest)
 # ------------------------------------------------------------------
 enable_testing()
 
-foreach(t test_units test_concurrency fuzz_book)
+foreach(t test_units test_itch test_concurrency fuzz_book)
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/tests)
     target_link_libraries(${t} Threads::Threads)
@@ -65,5 +67,20 @@ endforeach()
 
 set(NANORING_FUZZ_MESSAGES 2000000 CACHE STRING "Messages for the fuzz_book ctest entry")
 add_test(NAME units COMMAND test_units)
+add_test(NAME itch COMMAND test_itch)
 add_test(NAME concurrency COMMAND test_concurrency)
 add_test(NAME fuzz_book COMMAND fuzz_book --messages ${NANORING_FUZZ_MESSAGES})
+
+# End to end: synthetic ITCH file -> mmap -> parser -> books, verified.
+add_test(NAME itch_make COMMAND make_itch ${CMAKE_BINARY_DIR}/synthetic.itch --messages 1000000 --symbols 800)
+add_test(NAME itch_replay_verify COMMAND itch_replay ${CMAKE_BINARY_DIR}/synthetic.itch --verify)
+set_tests_properties(itch_make PROPERTIES FIXTURES_SETUP synthetic_itch)
+set_tests_properties(itch_replay_verify PROPERTIES FIXTURES_REQUIRED synthetic_itch)
+# ...and the checks must actually catch problems: a corrupted file must fail.
+add_test(NAME itch_make_corrupt COMMAND make_itch ${CMAKE_BINARY_DIR}/corrupt.itch --messages 100000 --corrupt)
+add_test(NAME itch_replay_detects_corruption COMMAND itch_replay ${CMAKE_BINARY_DIR}/corrupt.itch --verify)
+set_tests_properties(itch_make_corrupt PROPERTIES FIXTURES_SETUP corrupt_itch)
+# Pass only if the verifier ran to completion and reported exactly the two
+# injected faults (a crash or sanitizer abort must not count as "detected").
+set_tests_properties(itch_replay_detects_corruption PROPERTIES FIXTURES_REQUIRED corrupt_itch
+    PASS_REGULAR_EXPRESSION "refs to unknown orders +1[^0-9].*crossed during mkt hours +1[^0-9].*=> FAIL")

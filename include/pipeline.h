@@ -3,6 +3,8 @@
 #include "simd_decoder.h"
 #include "broadcast_journal.h"
 #include "order_book.h"
+#include "shard_map.h"
+#include "itch_codec.h"
 
 #include <atomic>
 #include <thread>
@@ -64,32 +66,6 @@ struct LatencyTracker {
     }
 };
 
-// Which shard owns a symbol. Every component that partitions by symbol must
-// use this one function so that routing and ownership always agree.
-// Full 64-bit avalanche (murmur3 fmix64): ticker keys often differ only in a
-// few high bytes ("GOOG    " vs "GOOGL   "), so a weak mix would pile many
-// symbols onto one shard.
-inline size_t shard_for(uint64_t ticker_key, size_t num_shards) {
-    uint64_t h = ticker_key;
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    h *= 0xc4ceb9fe1a85ec53ULL;
-    h ^= h >> 33;
-    return static_cast<size_t>(h % num_shards);
-}
-
-// Distinct ticker keys in an order stream — the "symbol universe". Real ITCH
-// feeds announce this via Stock Directory ('R') messages before the open.
-inline std::vector<uint64_t> unique_tickers(const DecodedOrder* orders, size_t n) {
-    std::vector<uint64_t> keys;
-    for (size_t i = 0; i < n; i++) {
-        uint64_t k = orders[i].ticker_key;
-        if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
-    }
-    return keys;
-}
-
 // The broadcast journal carrying decoded orders between pipeline stages
 using OrderJournal = BroadcastJournal<131072>;  // 128K slot ring
 
@@ -98,12 +74,11 @@ class Pipeline {
 public:
     struct Config {
         size_t num_book_threads = 4;
-        size_t num_symbols = 64;       // total symbols in universe
-        size_t decode_batch_size = 256; // messages decoded before publishing
         bool measure_latency = true;
-        // If set, books for these symbols are created (and their order maps
-        // allocated) before the clock starts.
-        const std::vector<uint64_t>* symbols = nullptr;
+        // If set, books for these stock_locates are created before the clock starts.
+        const std::vector<uint16_t>* locates = nullptr;
+        // locate -> shard; nullptr = ShardMap::hashed(num_book_threads).
+        const ShardMap* shard_map = nullptr;
         bool keep_books = false;  // move final books into Results (tests)
     };
 
@@ -124,9 +99,37 @@ public:
     Pipeline(const Config& cfg) : config_(cfg) {}
 
     // Run the full pipeline on pre-decoded orders (for controlled benchmarking)
+    // Pre-decoded orders (controlled benchmarking).
     Results run(const DecodedOrder* orders, size_t num_orders) {
+        return run_impl(num_orders, [&](auto& publish) {
+            for (size_t i = 0; i < num_orders; i++) publish(orders[i]);
+        });
+    }
+
+    // End to end from a raw ITCH 5.0 byte stream (e.g. a MappedFile): the
+    // producer thread parses and publishes; book threads consume. Latency
+    // sampling is not supported here (message count unknown up front).
+    Results run_itch(const uint8_t* data, size_t len) {
+        Config saved = config_;
+        config_.measure_latency = false;
+        Results r = run_impl(0, [&](auto& publish) {
+            struct H {
+                decltype(publish)& pub;
+                void on_order(const DecodedOrder& o) { pub(o); }
+                void on_stock_directory(uint16_t, const char*) {}
+                void on_system_event(char, uint64_t) {}
+            } h{publish};
+            itch::parse(data, len, h);
+        });
+        config_ = saved;
+        return r;
+    }
+
+private:
+    // produce(publish) must call publish(const DecodedOrder&) once per message.
+    template <typename Producer>
+    Results run_impl(size_t expected_messages, Producer&& produce) {
         Results results;
-        results.total_messages = num_orders;
         results.thread_message_counts.resize(config_.num_book_threads, 0);
         results.thread_throughputs.resize(config_.num_book_threads, 0);
 
@@ -139,16 +142,15 @@ public:
         // Per-message publish timestamps for true end-to-end latency
         std::vector<uint64_t> publish_ts;
         if (config_.measure_latency) {
-            publish_ts.resize(num_orders, 0);
+            publish_ts.resize(expected_messages, 0);
         }
 
-        // Assign symbol shards: symbol hash % num_threads
-        auto get_shard = [this](uint64_t ticker_key) -> size_t {
-            return shard_for(ticker_key, config_.num_book_threads);
-        };
+        // Symbol -> shard by stock_locate (present on every ITCH message).
+        ShardMap hashed = config_.shard_map ? ShardMap::hashed(1) : ShardMap::hashed(config_.num_book_threads);
+        const ShardMap& get_shard = config_.shard_map ? *config_.shard_map : hashed;
 
-        if (config_.symbols)
-            for (uint64_t k : *config_.symbols) shard_managers[get_shard(k)].register_symbol(k);
+        if (config_.locates)
+            for (uint16_t l : *config_.locates) shard_managers[get_shard(l)].register_symbol(l);
 
         // --- STAGE 2: Book Builder Threads ---
         auto start_time = std::chrono::high_resolution_clock::now();
@@ -178,11 +180,12 @@ public:
                     while (local_seq < cached_published) {
                         const DecodedOrder& order = journal.get_payload<DecodedOrder>(local_seq);
 
-                        if (get_shard(order.ticker_key) == t) {
+                        if (get_shard(order.stock_locate) == t) {
                             shard_managers[t].apply(order);
                             local_count++;
 
-                            if (config_.measure_latency && t == 0 && (local_seq % 1000 == 0)) {
+                            if (config_.measure_latency && t == 0 && (local_seq % 1000 == 0) &&
+                                local_seq < publish_ts.size()) {
                                 auto now = std::chrono::high_resolution_clock::now();
                                 uint64_t consume_ns = static_cast<uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -207,24 +210,25 @@ public:
         static constexpr size_t PUBLISH_BATCH = 64;
         auto decode_start = std::chrono::high_resolution_clock::now();
 
-        for (size_t i = 0; i < num_orders; i++) {
-            // Lossless gating: spin until writing slot i cannot lap the
+        size_t seq = 0;
+        auto publish = [&](const DecodedOrder& o) {
+            // Lossless gating: spin until writing slot `seq` cannot lap the
             // slowest consumer. Without this, runs longer than the ring
             // capacity would silently overwrite unread slots.
-            while (!journal.can_publish(i)) {
-                cpu_pause();
-            }
-            if (config_.measure_latency) {
+            while (!journal.can_publish(seq)) cpu_pause();
+            if (config_.measure_latency && seq < publish_ts.size()) {
                 auto now = std::chrono::high_resolution_clock::now();
-                publish_ts[i] = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        now - start_time).count());
+                publish_ts[seq] = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_time).count());
             }
-            journal.publish_payload(i, orders[i]);
-            if ((i + 1) % PUBLISH_BATCH == 0 || i == num_orders - 1) {
-                journal.publish_fence(i + 1);
-            }
-        }
+            journal.publish_payload(seq, o);
+            seq++;
+            if (seq % PUBLISH_BATCH == 0) journal.publish_fence(seq);
+        };
+        produce(publish);
+        journal.publish_fence(seq);  // flush the last partial batch
+        size_t num_orders = seq;
+        results.total_messages = num_orders;
 
         auto decode_end = std::chrono::high_resolution_clock::now();
         results.decode_time_ms = std::chrono::duration<double, std::milli>(

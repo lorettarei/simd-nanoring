@@ -73,8 +73,8 @@ int main(int argc, char* argv[]) {
     Pipeline::Config cfg;
     cfg.num_book_threads = num_threads;
     cfg.measure_latency = true;
-    auto symbols = flow.symbol_keys();
-    cfg.symbols = &symbols;
+    auto locates = flow.symbol_locates();
+    cfg.locates = &locates;
 
     Pipeline pipeline(cfg);
     auto results = pipeline.run(orders.data(), orders.size());

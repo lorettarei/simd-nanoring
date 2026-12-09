@@ -5,7 +5,7 @@
 <!-- BENCH:env:BEGIN -->
 **Platform:** Apple M3 Pro (6P + 6E), ARM64 NEON, macOS  
 **Compiler:** Clang 21.0, `-O3 -march=native`  
-**Workload:** 20,000,000 synthetic messages from `OrderFlowGenerator` (valid flow: every Execute / Delete / Replace hits a live order), 64 symbols, 45% Add / 10% Execute / 35% Delete / 10% Replace  
+**Workload:** 20,000,000 synthetic messages from `OrderFlowGenerator` (valid flow: every Execute / Delete / Replace hits a live order), 64 symbols, 45% Add / 8% Execute / 2% Cancel / 35% Delete / 10% Replace  
 **Method:** each configuration runs once as a discarded warm-up, then 10 timed runs. Throughput is computed from the **median** time. CV = stddev / mean.  
 **Caveat:** macOS cannot pin threads to cores, and this CPU mixes performance and efficiency cores, so multi-threaded rows may include threads scheduled on E-cores.
 <!-- BENCH:env:END -->
@@ -15,8 +15,8 @@
 <!-- BENCH:decode:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| Scalar (sequential field extraction) | 26.14 | 25.61 | 2.8% | 765.14 | 1.00x |  |
-| SIMD vectorized (4-wide batch) | 28.05 | 27.05 | 2.9% | 712.93 | 0.93x | decoded=20000000 |
+| Scalar (sequential field extraction) | 23.56 | 22.76 | 3.6% | 849.04 | 1.00x |  |
+| SIMD vectorized (4-wide batch) | 28.84 | 27.74 | 2.4% | 693.56 | 0.82x | decoded=20000000 |
 
 *vs baseline: time ratio vs. scalar decode.*
 <!-- BENCH:decode:END -->
@@ -26,9 +26,9 @@
 <!-- BENCH:layout:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| AoS scan (stride-48 per field) | 13.91 | 13.26 | 3.3% | 1,438 | 1.00x | matches=312400 |
-| SoA scalar scan (contiguous fields) | 7.76 | 7.42 | 2.6% | 2,577 | 1.79x | matches=312400 |
-| SoA SIMD scan (vectorized compare) | 4.31 | 4.26 | 0.9% | 4,639 | 3.23x | matches=312400 |
+| AoS scan (stride-48 per field) | 13.62 | 12.42 | 6.8% | 1,468 | 1.00x | matches=65043 |
+| SoA scalar scan (contiguous fields) | 13.30 | 12.61 | 3.1% | 1,503 | 1.02x | matches=65043 |
+| SoA SIMD scan (vectorized compare) | 4.76 | 4.26 | 7.0% | 4,205 | 2.86x | matches=65043 |
 
 *vs baseline: time ratio vs. AoS scan.*
 <!-- BENCH:layout:END -->
@@ -38,14 +38,14 @@
 <!-- BENCH:journal:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| Naive (1 consumers) | 223.01 | 175.52 | 8.6% | 89.68 | — |  |
-| Naive (2 consumers) | 294.97 | 285.58 | 1.5% | 67.80 | — |  |
-| Naive (4 consumers) | 459.18 | 447.33 | 10.8% | 43.56 | — |  |
-| Naive (8 consumers) | 1658.58 | 1343.28 | 7.2% | 12.06 | — |  |
-| Batched-64 + cached (1 consumers) | 34.15 | 34.10 | 0.4% | 585.58 | 6.53x |  |
-| Batched-64 + cached (2 consumers) | 34.98 | 34.91 | 2.0% | 571.82 | 8.43x |  |
-| Batched-64 + cached (4 consumers) | 74.98 | 63.70 | 10.5% | 266.75 | 6.12x |  |
-| Batched-64 + cached (8 consumers) | 93.16 | 88.77 | 2.9% | 214.68 | 17.80x |  |
+| Naive (1 consumers) | 215.13 | 205.64 | 4.6% | 92.97 | — |  |
+| Naive (2 consumers) | 298.90 | 281.89 | 3.0% | 66.91 | — |  |
+| Naive (4 consumers) | 452.56 | 442.11 | 1.8% | 44.19 | — |  |
+| Naive (8 consumers) | 1504.90 | 1477.10 | 1.9% | 13.29 | — |  |
+| Batched-64 + cached (1 consumers) | 31.15 | 31.01 | 0.8% | 642.11 | 6.91x |  |
+| Batched-64 + cached (2 consumers) | 32.04 | 31.95 | 0.3% | 624.15 | 9.33x |  |
+| Batched-64 + cached (4 consumers) | 33.63 | 32.74 | 11.1% | 594.77 | 13.46x |  |
+| Batched-64 + cached (8 consumers) | 103.78 | 100.80 | 1.5% | 192.72 | 14.50x |  |
 
 *vs baseline: time ratio vs. naive publish with the same consumer count.*
 <!-- BENCH:journal:END -->
@@ -55,10 +55,10 @@
 <!-- BENCH:pipeline:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| 1 book thread(s) | 1527.84 | 1433.96 | 4.6% | 13.09 | 1.00x | efficiency=100% per_thread=[20000000] |
-| 2 book thread(s) | 1009.52 | 937.68 | 9.6% | 19.81 | 1.51x | efficiency=76% per_thread=[9377349,10622651] |
-| 4 book thread(s) | 826.26 | 735.43 | 11.0% | 24.21 | 1.85x | efficiency=46% per_thread=[3127042,7186812,6250307,3435839] |
-| 8 book thread(s) | 699.55 | 659.65 | 6.5% | 28.59 | 2.18x | efficiency=27% per_thread=[1252259,3435768,3123114,2186464,1874783,3751044,3127193,1249375] |
+| 1 book thread(s) | 1552.69 | 1498.01 | 5.0% | 12.88 | 1.00x | efficiency=100% per_thread=[20000000] |
+| 2 book thread(s) | 1009.40 | 984.30 | 6.6% | 19.81 | 1.54x | efficiency=77% per_thread=[7811243,12188757] |
+| 4 book thread(s) | 538.67 | 529.11 | 3.4% | 37.13 | 2.88x | efficiency=72% per_thread=[4060987,6564989,3750256,5623768] |
+| 8 book thread(s) | 592.00 | 543.06 | 4.1% | 33.78 | 2.62x | efficiency=33% per_thread=[312603,3125215,938259,2189180,3748384,3439774,2811997,3434588] |
 
 *vs baseline: speedup vs. 1 book thread; efficiency = speedup / threads.*
 <!-- BENCH:pipeline:END -->
@@ -68,10 +68,10 @@
 <!-- BENCH:routed:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| Routed (1 threads) | 1617.67 | 1583.03 | 3.6% | 12.36 | 0.94x | per_thread=[20000000] |
-| Routed (2 threads) | 979.42 | 889.79 | 6.3% | 20.42 | 1.03x | per_thread=[9377349,10622651] |
-| Routed (4 threads) | 698.02 | 620.95 | 10.6% | 28.65 | 1.18x | per_thread=[3127042,7186812,6250307,3435839] |
-| Routed (8 threads) | 475.28 | 441.07 | 7.8% | 42.08 | 1.47x | per_thread=[1252259,3435768,3123114,2186464,1874783,3751044,3127193,1249375] |
+| Routed (1 threads) | 1799.49 | 1771.18 | 0.8% | 11.11 | 0.86x | per_thread=[20000000] |
+| Routed (2 threads) | 1063.70 | 1050.70 | 1.0% | 18.80 | 0.95x | per_thread=[7811243,12188757] |
+| Routed (4 threads) | 509.30 | 507.41 | 0.4% | 39.27 | 1.06x | per_thread=[4060987,6564989,3750256,5623768] |
+| Routed (8 threads) | 411.22 | 401.30 | 2.1% | 48.64 | 1.44x | per_thread=[312603,3125215,938259,2189180,3748384,3439774,2811997,3434588] |
 
 *vs baseline: time ratio vs. broadcast pipeline with the same thread count (<1 = routed is slower).*
 <!-- BENCH:routed:END -->
@@ -81,13 +81,12 @@
 <!-- BENCH:book:BEGIN -->
 | Configuration | Median (ms) | Min (ms) | CV | Throughput (Mpps) | vs baseline | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| Single book (all symbols, sequential) | 2011.60 | 1796.65 | 7.6% | 9.94 | 1.00x | adds=8997796 execs=2000666 |
-| Sharded manager (sequential) | 1379.55 | 1316.22 | 5.1% | 14.50 | 1.46x | symbols=64 |
-| Parallel sharded (2 threads) | 733.43 | 696.23 | 9.9% | 27.27 | 2.74x | total_processed=20000000 |
-| Parallel sharded (4 threads) | 542.72 | 510.15 | 13.0% | 36.85 | 3.71x | total_processed=20000000 |
-| Parallel sharded (8 threads) | 333.60 | 308.87 | 7.8% | 59.95 | 6.03x | total_processed=20000000 |
+| 1 manager, 1 thread (sequential) | 1560.64 | 1536.08 | 1.9% | 12.82 | 1.00x | symbols=64 |
+| Parallel sharded (2 threads) | 879.52 | 865.24 | 1.3% | 22.74 | 1.77x | total_processed=20000000 |
+| Parallel sharded (4 threads) | 426.44 | 423.59 | 0.9% | 46.90 | 3.66x | total_processed=20000000 |
+| Parallel sharded (8 threads) | 257.73 | 244.47 | 2.6% | 77.60 | 6.06x | total_processed=20000000 |
 
-*vs baseline: time ratio vs. single book.*
+*vs baseline: time ratio vs. one manager on one thread.*
 <!-- BENCH:book:END -->
 
 ## Journal Transit Latency (producer publish → consumer read)
@@ -95,11 +94,11 @@
 <!-- BENCH:latency:BEGIN -->
 | Percentile | Median of runs (ns) | Min (ns) | Max (ns) |
 | :--- | ---: | ---: | ---: |
-| P50 | 83 | 83 | 417 |
-| P90 | 500 | 84 | 108,459 |
-| P99 | 7,958 | 6,541 | 743,333 |
-| P99.9 | 13,125 | 11,375 | 911,916 |
-| Max | 16,438 | 13,584 | 1,700,666 |
+| P50 | 83 | 83 | 83 |
+| P90 | 458 | 84 | 500 |
+| P99 | 4,646 | 541 | 14,417 |
+| P99.9 | 13,229 | 7,583 | 41,291 |
+| Max | 22,270 | 12,167 | 69,125 |
 
 *2,000,000 samples per run, 10 runs, 1 consumer, unbatched publish. Observed clock resolution: **41.00 ns**. Any value within ~2 ticks of the resolution is timer quantization, not a real measurement; sub-tick latency needs `rdtsc`/`cntvct` (planned).*
 <!-- BENCH:latency:END -->
